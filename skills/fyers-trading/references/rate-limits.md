@@ -18,8 +18,10 @@ Limits depend on the user's **API plan** and the **API type**
 - Breaching the **per-minute** cap **more than 3 times in a day** gets the user **blocked
   for the rest of the day**. Build conservative pacing.
 - **Don't poll for live prices** — use the data WebSocket (see `references/websocket.md`).
-- WebSocket: data socket **Standard 100 / Prime 5,000** symbols per connection; TBT socket
-  **Standard 1 / Prime 15** symbols.
+- WebSocket symbol limits are **per user, across all your connections** to that socket — a
+  second connection does not add quota. Data socket **Standard 100 / Prime 5,000** symbols;
+  TBT socket **Standard 1 / Prime 15** (Prime: up to 3 connections × 5 symbols). Going over the
+  limit means the connection is not established.
 
 ### Practical pacing
 **Enforce every window, not just per-second** — the per-minute cap is usually the one that

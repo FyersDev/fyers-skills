@@ -157,12 +157,13 @@ def summary() -> dict:
     submitted_orders    — orders with outcome == "submitted"
     error_orders        — orders with outcome == "error"
     <outcome>_orders    — rejected, not_sent, unknown (MAY be live — check!),
-                          confirmed_after_check, rejected_after_check
+                          partial (sliced order: some slices live, some rejected),
+                          confirmed_after_check, rejected_after_check, partial_after_check
     unknown_events      — cancel / kill-switch attempts whose outcome is unknown
     unique_symbols      — set of distinct symbols that appear in order payloads
     """
-    outcomes = ("submitted", "error", "rejected", "not_sent", "unknown",
-                "confirmed_after_check", "rejected_after_check")
+    outcomes = ("submitted", "error", "rejected", "not_sent", "unknown", "partial",
+                "confirmed_after_check", "rejected_after_check", "partial_after_check")
     stats: dict = {
         "total_entries": 0,
         "total_orders": 0,

@@ -184,7 +184,7 @@ class PlaceOrderTests(_Base):
                     get=[lambda req: book(entry(self.tag, id="9", status=5, message="RMS: margin"))])
         r = self.place(fake)
         self.assertEqual((r["s"], r["id"]), ("error", "9"))
-        self.assertIn("REJECTED: RMS: margin", r["message"])
+        self.assertIn("order 9 was rejected: RMS: margin", r["message"])
         self.assertEqual(self.last_log()["outcome"], "rejected_after_check")
 
     def test_supplied_tag_earlier_rejection_stays_unknown(self):
@@ -280,6 +280,91 @@ class PlaceOrderTests(_Base):
                  {"id": "3", "orderTag": "1:abcd"})
         r = self.call(Fake(get=[b]), lambda: self.fc.find_orders_by_tag("abc"))
         self.assertEqual([o["id"] for o in r], ["1", "2"])
+
+
+# --- auto-sliced orders (isSliceOrder) -------------------------------------
+def slice_ok(oid):
+    return {"statusCode": 200, "statusDescription": "OK",
+            "body": {"s": "ok", "code": 1101, "message": "Successfully placed order", "id": oid}}
+
+
+def slice_rej(msg="RMS: margin"):
+    return {"statusCode": 400, "statusDescription": "Bad Request",
+            "body": {"s": "error", "code": -99, "message": msg}}
+
+
+def sliced(*entries):
+    """FYERS slice response: top-level code/message + data list, NO top-level s."""
+    return {"code": 1101, "message": "Order Slice placed successfully", "data": list(entries)}
+
+
+class SlicedOrderTests(_Base):
+    SLICE_ORDER = dict(ORDER, qty=3150, isSliceOrder=True)
+
+    def place_sliced(self, fake, **kw):
+        return self.place(fake, dict(self.SLICE_ORDER, **kw))
+
+    def test_all_slices_placed_is_submitted_with_every_id(self):
+        fake = Fake(write=[sliced(slice_ok("372"), slice_ok("373"), slice_ok("374"))])
+        r = self.place_sliced(fake)
+        self.assertEqual((r["s"], r["id"], r["ids"]), ("ok", "372", ["372", "373", "374"]))
+        self.assertEqual([s["outcome"] for s in r["slices"]], ["placed"] * 3)
+        self.assertEqual((fake.n("POST"), fake.n("GET")), (1, 0))  # definite: no check
+        self.assertEqual(self.last_log()["outcome"], "submitted")
+
+    def test_all_placed_with_own_tag_is_not_unknown(self):
+        # the reported bug: a supplied tag + slice response raised FyersOrderUnknown
+        r = self.place_sliced(Fake(write=[sliced(slice_ok("1"), slice_ok("2"))]), orderTag="mybot")
+        self.assertEqual((r["s"], r["ids"]), ("ok", ["1", "2"]))
+
+    def test_some_slices_rejected_is_partial(self):
+        r = self.place_sliced(Fake(write=[sliced(slice_ok("1"), slice_rej(), slice_ok("3"))]))
+        self.assertEqual((r["s"], r["ids"]), ("partial", ["1", "3"]))
+        self.assertEqual([s["outcome"] for s in r["slices"]], ["placed", "rejected", "placed"])
+        self.assertIn("NOTE: Sliced order PARTIAL: 2 of 3 slices placed", self.err.getvalue())
+        self.assertEqual(self.last_log()["outcome"], "partial")
+
+    def test_all_slices_rejected(self):
+        r = self.place_sliced(Fake(write=[sliced(slice_rej(), slice_rej())]))
+        self.assertEqual((r["s"], r["ids"], r["id"]), ("error", [], None))
+        self.assertEqual(self.last_log()["outcome"], "rejected")
+
+    def test_unclear_slice_checked_and_all_found_is_confirmed(self):
+        def found(req):
+            return book(entry(self.tag, id="1", status=6), entry(self.tag, id="2", status=2))
+        fake = Fake(write=[self.remember_tag_then(sliced(slice_ok("1"), {"statusCode": 504}))],
+                    get=[found])
+        r = self.place_sliced(fake)
+        self.assertEqual((r["s"], r["verified"], r["ids"], r["id"]), ("ok", True, ["1", "2"], "1"))
+        self.assertEqual(fake.n("POST"), 1)
+        self.assertEqual(self.last_log()["outcome"], "confirmed_after_check")
+
+    def test_unclear_slice_fewer_found_stays_unknown(self):
+        def found(req):
+            return book(entry(self.tag, id="1", status=6))
+        fake = Fake(write=[self.remember_tag_then(sliced(slice_ok("1"), {"statusCode": 504}))],
+                    get=[found])
+        with self.assertRaises(fyers_client.FyersOrderUnknown) as cm:
+            self.place_sliced(fake)
+        msg = str(cm.exception)
+        self.assertIn("1 of 2 slices unclear", msg)
+        self.assertIn("only 1 of 2 slices with tag", msg)
+        self.assertEqual(self.last_log()["outcome"], "unknown")
+
+    def test_502_on_sliced_order_reports_every_slice(self):
+        # no slice response at all; check finds 3 orders for the generated tag, one rejected
+        def found(req):
+            return book(entry(self.tag, id="1", status=6), entry(self.tag, id="2", status=5),
+                        entry(self.tag, id="3", status=2))
+        fake = Fake(write=[self.remember_tag_then(_http(502))], get=[found])
+        r = self.place_sliced(fake)
+        self.assertEqual((r["s"], r["ids"]), ("partial", ["1", "2", "3"]))
+        self.assertIn("2 (rejected)", r["message"])
+        self.assertEqual(self.last_log()["outcome"], "partial_after_check")
+
+    def test_summary_counts_partial(self):
+        self.place_sliced(Fake(write=[sliced(slice_ok("1"), slice_rej())]))
+        self.assertEqual(trade_logger.summary()["partial_orders"], 1)
 
 
 # --- cancelling ------------------------------------------------------------

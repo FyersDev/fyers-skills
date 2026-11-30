@@ -43,7 +43,12 @@ Field rules:
   ⚠️ **CO and BO are deprecated by FYERS** (changelog 02 Aug 2026) — don't use them in new
   code; for stop-loss/target on an open position use the positions SL/TP modify instead.
 - `orderTag`: alphanumeric 1–30 chars; not for BO/CO; can't be the clientId or "Untagged".
-- `isSliceOrder: true` auto-slices large F&O orders (NSE CM/NFO/BFO only, ≤10 slices).
+- `isSliceOrder: true` auto-slices large F&O orders (NSE CM/NFO/BFO only, ≤10 slices). Each
+  slice is a separate order with its own ID. The response has **no top-level `s`**:
+  `{"code":1101,"message":"Order Slice placed successfully","data":[{"statusCode":200,
+  "body":{"s":"ok","code":1101,"id":"…"}}, …]}`. `place_order()` judges each slice and returns
+  `s` = `ok` (all placed) / `partial` (some rejected — part of the quantity is live) / `error`,
+  plus `ids` (placed slice IDs), `id` (first) and `slices` (`[{id, outcome, message}]`).
 
 Response: `{"s":"ok","code":1101,"message":"Order submitted... Ref. No.XXX","id":"XXX"}`.
 Code `201` = request made but no ack → the client treats it as an unclear outcome (below).
@@ -55,6 +60,7 @@ Every write (`place_order`, `cancel_order`, `activate_killswitch`) goes through 
 | What happened | Client does | Logged `outcome` |
 |---|---|---|
 | Accepted (`s: ok`) | returns the response | `submitted` |
+| Sliced order, every slice definite | returns `s` ok / partial / error with `ids`, `slices` | `submitted` / `partial` / `rejected` |
 | Rejected (4xx / `s: error`) | returns / raises it unchanged | `rejected` / `error` |
 | Never reached FYERS (DNS failure, connection refused) | raises `FyersNotSent` — safe to retry | `not_sent` |
 | **Unclear**: 5xx, timeout, dropped connection, garbled body, code `201` | **one read-only check** (order book by tag / by id, or kill-switch status), then: | |

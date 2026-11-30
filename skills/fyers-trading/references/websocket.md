@@ -31,8 +31,9 @@ fyers.connect()
 - `litemode=True` → only `{symbol, ltp, type:'sf'}` (lower bandwidth).
 - `DepthUpdate`: `bid_price1..5, ask_price1..5, bid_size1..5, ask_size1..5, bid_order1..5, ask_order1..5`.
 - `unsubscribe(symbols=[...], data_type=...)` to drop symbols.
-- **Limit: Standard plan 100 / Prime 5,000 symbols per connection** (ask the user's plan;
-  assume Standard). Tune throughput via `setQueueProcessInterval(ms)` (1–2000ms).
+- **Limit: Standard plan 100 / Prime 5,000 symbols per user, across all your data-socket
+  connections** — opening another connection does not add quota, and a subscription that
+  would exceed it is refused (ask the user's plan; assume Standard). Tune throughput via `setQueueProcessInterval(ms)` (1–2000ms).
 
 ## Order socket — live order/trade/position updates
 
@@ -65,7 +66,9 @@ from fyers_apiv3.FyersWebsocket.tbt_ws import FyersTbtSocket, SubscriptionModes
 # subscribe(symbol_tickers=[...], channelNo="1", mode=SubscriptionModes.DEPTH)
 # then switchChannel(resume_channels=["1"], pause_channels=[])  # required to actually stream
 ```
-Limits: **Standard plan 1 / Prime 15 symbols** · channels 1–50.
+Limits: **per user, across all TBT connections — Standard plan 1 symbol / Prime 15 symbols**
+(Prime: up to 3 connections × 5 symbols) · channels 1–50.
+Source: https://fyers.in/api-docs/v3/getting-started/plans-and-limits/#websocket-subscription-limits
 
 ## Choosing a feed
 - LTP/quote/strategy signals → **data socket** `SymbolUpdate` (or `litemode`).
