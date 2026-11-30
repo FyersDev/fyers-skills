@@ -120,8 +120,7 @@ def main() -> int:
     try:
         result = fc.place_order(order, dry_run=dry_run)
     except FyersOrderUnknown as e:
-        print(f"\n!!! ORDER OUTCOME UNKNOWN — it may be LIVE. Do NOT re-run blindly.\n{e}")
-        print(f"Check first: fc.find_orders_by_tag({e.order_tag!r})")
+        print(f"\n!!! {e}")
         return 3
     print(result)
     return 0

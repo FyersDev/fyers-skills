@@ -47,11 +47,28 @@ class FyersOrderUnknown(RuntimeError):
 
     Never resubmit blindly — check the orderbook (find_orders_by_tag) first.
     """
-    def __init__(self, msg: str, payload: dict | None, http_code: int | None):
-        super().__init__(msg)
+    def __init__(self, payload: dict | None, http_code: int | None, server_said: str = ""):
+        p = payload or {}
         self.payload = payload
         self.http_code = http_code
-        self.order_tag = (payload or {}).get("orderTag")
+        self.order_tag = p.get("orderTag")
+        cause = f"HTTP {http_code}" if http_code else "no response: timeout or dropped connection"
+        if "symbol" in p:  # place
+            side = {1: "BUY", -1: "SELL"}.get(p.get("side"), "order")
+            what = f"{side} {p.get('qty')} {p['symbol']} may have been placed."
+            check = (f"Check the order book for tag {self.order_tag}: "
+                     f"fc.find_orders_by_tag('{self.order_tag}')" if self.order_tag
+                     else "Check the order book: fc.orderbook()")
+            msg = f"Order status UNKNOWN ({cause}): {what}\nDo not resend. {check}"
+        elif "id" in p:  # cancel
+            msg = (f"Cancel status UNKNOWN ({cause}): order {p['id']} may already be cancelled.\n"
+                   f"Do not resend. Check its status: fc.orderbook() (id {p['id']})")
+        else:
+            msg = (f"Request status UNKNOWN ({cause}): it may have gone through.\n"
+                   f"Do not resend. Check the order book: fc.orderbook()")
+        if server_said.strip():
+            msg += f"\nServer said: {server_said.strip()}"
+        super().__init__(msg)
 
 
 class FyersClient:
@@ -105,18 +122,12 @@ class FyersClient:
                     continue
                 body = e.read().decode(errors="ignore")
                 if is_5xx and method != "GET":
-                    raise FyersOrderUnknown(
-                        f"HTTP {e.code} on {method} {url} — outcome UNKNOWN, the request "
-                        f"may have been executed. Check the orderbook before resubmitting. "
-                        f"{body}", payload, e.code) from e
+                    raise FyersOrderUnknown(payload, e.code, body) from e
                 raise RuntimeError(f"HTTP {e.code} on {method} {url}: {body}") from e
             except (urllib.error.URLError, TimeoutError) as e:
                 if method == "GET":
                     raise
-                raise FyersOrderUnknown(
-                    f"{type(e).__name__} on {method} {url} — outcome UNKNOWN, the request "
-                    f"may have been executed. Check the orderbook before resubmitting.",
-                    payload, None) from e
+                raise FyersOrderUnknown(payload, None) from e
 
     def _get(self, url: str) -> dict:
         return self._request("GET", url)
