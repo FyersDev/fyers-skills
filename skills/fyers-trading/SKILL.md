@@ -49,6 +49,8 @@ real-money safety rules below.
    cancels real orders, state plainly what it will do and have the user confirm.
 5. **Respect rate limits:** 10 req/sec, 200 req/min, 100,000 req/day; order ops ≤10/sec
    (HTTP 429 → honor `Retry-After`). Breach the per-minute cap >3×/day → blocked all day.
+   **Never auto-retry an order on 5xx/timeout** — it may already be live. Check the
+   orderbook by `orderTag` first (`FyersOrderUnknown` → `find_orders_by_tag`).
 6. **Use WebSocket for live ticks**, never a polling loop on `/quotes`.
 7. **Tokens expire daily.** A 401 / code `-8`/`-15`/`-16`/`-17` means re-login, not retry.
 

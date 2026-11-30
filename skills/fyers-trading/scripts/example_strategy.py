@@ -25,9 +25,9 @@ import datetime as dt
 import sys
 
 try:
-    from .fyers_client import FyersClient, FyersAuthError
+    from .fyers_client import FyersClient, FyersAuthError, FyersOrderUnknown
 except ImportError:
-    from fyers_client import FyersClient, FyersAuthError
+    from fyers_client import FyersClient, FyersAuthError, FyersOrderUnknown
 
 
 def sma(values: list[float], window: int) -> list[float | None]:
@@ -117,7 +117,12 @@ def main() -> int:
             print("Confirmation failed — staying in dry-run.")
             dry_run = True
 
-    result = fc.place_order(order, dry_run=dry_run)
+    try:
+        result = fc.place_order(order, dry_run=dry_run)
+    except FyersOrderUnknown as e:
+        print(f"\n!!! ORDER OUTCOME UNKNOWN — it may be LIVE. Do NOT re-run blindly.\n{e}")
+        print(f"Check first: fc.find_orders_by_tag({e.order_tag!r})")
+        return 3
     print(result)
     return 0
 

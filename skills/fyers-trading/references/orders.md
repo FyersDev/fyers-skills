@@ -46,6 +46,17 @@ Field rules:
 Response: `{"s":"ok","code":1101,"message":"Order submitted... Ref. No.XXX","id":"XXX"}`.
 Code `201` = request made but no ack → poll the orderbook to confirm.
 
+### Unknown outcome — never resend blindly
+A 5xx or timeout on placement does **not** mean the order failed; it may be live. The
+client never retries it. `place_order()` auto-sets a unique `orderTag` (except BO/CO), so:
+```python
+try:
+    fc.place_order(order, dry_run=False)
+except FyersOrderUnknown as e:
+    found = fc.find_orders_by_tag(e.order_tag)  # [] may still mean "in transit"
+    # show `found` to the user; resubmit only on their explicit go-ahead
+```
+
 ### Modify — PATCH `/api/v3/orders/sync`
 Body: `{"id":"<orderId>", "type":1, "limitPrice":..., "stopPrice":..., "qty":..., "disclosedQty":...}`.
 

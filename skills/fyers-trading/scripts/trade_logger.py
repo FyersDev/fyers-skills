@@ -67,6 +67,9 @@ def log_order(
         Optional dict for strategy context (e.g. ``{"strategy": "sma_cross",
         "signal": "BUY"}``).  Stored as-is.
     """
+    # FyersOrderUnknown (matched by name — importing fyers_client here is circular):
+    # the order MAY be live, so never log it as a plain "error".
+    unknown = type(result).__name__ == "FyersOrderUnknown"
     if isinstance(result, Exception):
         result_val: "dict | str" = str(result)
     else:
@@ -75,6 +78,8 @@ def log_order(
     # Derive outcome from the result
     if dry_run:
         outcome = "dry_run"
+    elif unknown or (isinstance(result_val, dict) and result_val.get("status_unknown")):
+        outcome = "unknown"
     elif isinstance(result_val, str):
         outcome = "error"
     elif isinstance(result_val, dict) and result_val.get("s") == "ok":

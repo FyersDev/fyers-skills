@@ -48,5 +48,12 @@ modified · `1103` cancelled · `1605` socket subscribed.
 - `401` / negative auth codes (`-8/-15/-16/-17`) → **re-login once**, then surface the error.
   Don't retry-loop with a dead token.
 - `429` → back off per `Retry-After`/`X-Retry-After-Ms`, then retry with exponential backoff.
-- `5xx` → retry a few times with backoff + jitter.
+  Safe for orders too: a rate-limited request was rejected, not processed.
+- `5xx` on a **read** (GET: quotes, history, orderbook, positions…) → retry a few times with
+  backoff + jitter.
+- `5xx`, timeout or dropped connection on a **write** (place / modify / cancel order) →
+  **never auto-retry.** The exchange may already have accepted it; a resend can create a
+  duplicate live order. Treat the outcome as UNKNOWN: check the orderbook for the order's
+  `orderTag` (`fc.find_orders_by_tag(tag)`), then let the user decide. `fyers_client.py`
+  raises `FyersOrderUnknown` for this. Code `201` (no ack) is also unknown — same check.
 - `-50` / `-300` / `-99` → **do not retry**; the request is wrong — fix and report.

@@ -23,6 +23,7 @@ CLI smoke test (read-only):
 from __future__ import annotations
 
 import json
+import secrets
 import sys
 import time
 import urllib.error
@@ -41,6 +42,18 @@ class FyersAuthError(RuntimeError):
     """Raised when the token is missing/expired — caller should re-login."""
 
 
+class FyersOrderUnknown(RuntimeError):
+    """A write (place/cancel) hit a 5xx or network error: it MAY have gone through.
+
+    Never resubmit blindly — check the orderbook (find_orders_by_tag) first.
+    """
+    def __init__(self, msg: str, payload: dict | None, http_code: int | None):
+        super().__init__(msg)
+        self.payload = payload
+        self.http_code = http_code
+        self.order_tag = (payload or {}).get("orderTag")
+
+
 class FyersClient:
     def __init__(self, token: dict | None = None, max_retries: int = 3):
         tok = token or load_token()
@@ -53,6 +66,9 @@ class FyersClient:
         self.max_retries = max_retries
 
     # --- core request with auth + 429 backoff ---------------------------------
+    # 429 is retried for every method (request was rejected, not processed).
+    # 5xx is retried for GET only: on a write, the server may already have acted,
+    # so a resend can duplicate a live order. Writes raise FyersOrderUnknown instead.
     def _request(self, method: str, url: str, payload: dict | None = None) -> dict:
         headers = {
             "Authorization": f"{self.app_id}:{self.access_token}",
@@ -82,12 +98,25 @@ class FyersClient:
                     time.sleep(delay)
                     attempt += 1
                     continue
-                if 500 <= e.code < 600 and attempt < self.max_retries:
+                is_5xx = 500 <= e.code < 600
+                if is_5xx and method == "GET" and attempt < self.max_retries:
                     time.sleep(2 ** attempt)
                     attempt += 1
                     continue
                 body = e.read().decode(errors="ignore")
+                if is_5xx and method != "GET":
+                    raise FyersOrderUnknown(
+                        f"HTTP {e.code} on {method} {url} — outcome UNKNOWN, the request "
+                        f"may have been executed. Check the orderbook before resubmitting. "
+                        f"{body}", payload, e.code) from e
                 raise RuntimeError(f"HTTP {e.code} on {method} {url}: {body}") from e
+            except (urllib.error.URLError, TimeoutError) as e:
+                if method == "GET":
+                    raise
+                raise FyersOrderUnknown(
+                    f"{type(e).__name__} on {method} {url} — outcome UNKNOWN, the request "
+                    f"may have been executed. Check the orderbook before resubmitting.",
+                    payload, None) from e
 
     def _get(self, url: str) -> dict:
         return self._request("GET", url)
@@ -110,6 +139,16 @@ class FyersClient:
 
     def tradebook(self) -> dict:
         return self._get(f"{API_BASE}/tradebook")
+
+    def find_orders_by_tag(self, tag: str) -> list[dict]:
+        """Orders today carrying `orderTag == tag`. Use after FyersOrderUnknown.
+
+        Empty does NOT prove the order was never placed (it may be in transit) —
+        re-check shortly or ask the user before resubmitting.
+        """
+        # ponytail: client-side filter on the full orderbook; switch to the
+        # server-side `?order_tag=` filter once its `1:` prefix format is confirmed.
+        return [o for o in self.orderbook().get("orderBook", []) if o.get("orderTag") == tag]
 
     # --- market data ----------------------------------------------------------
     def quotes(self, symbols: list[str]) -> dict:
@@ -180,6 +219,10 @@ class FyersClient:
         order.setdefault("disclosedQty", 0)
         order.setdefault("validity", "DAY")
         order.setdefault("offlineOrder", False)
+        # Unique tag so an ambiguous outcome can be matched exactly in the orderbook.
+        # FYERS: alphanumeric, 1-30 chars, not allowed on BO/CO.
+        if not order.get("orderTag") and order["productType"] not in ("BO", "CO"):
+            order["orderTag"] = f"ai{int(time.time() * 1000)}{secrets.token_hex(4)}"
 
         if dry_run:
             print("[DRY-RUN] would POST /orders/sync with:")
@@ -200,8 +243,10 @@ class FyersClient:
                 from .trade_logger import log_order
             except ImportError:
                 from trade_logger import log_order
-            log_order(order, str(exc), dry_run=False)
+            log_order(order, exc, dry_run=False)
             raise
+        if result.get("code") == 201:  # request made, no ack — status unconfirmed
+            result["status_unknown"] = True
         try:
             from .trade_logger import log_order
         except ImportError:
