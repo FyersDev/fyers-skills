@@ -23,6 +23,7 @@ CLI smoke test (read-only):
 """
 from __future__ import annotations
 
+import datetime as dt
 import http.client
 import json
 import secrets
@@ -111,10 +112,22 @@ def _b36(n: int) -> str:
     return s or "0"
 
 
-def unique_order_tag(prefix: str = "") -> str:
-    """FYERS orderTag: alphanumeric, <=30 chars. User prefix (<=14) + 16-char unique suffix."""
-    p = "".join(ch for ch in prefix if ch.isalnum())[:14] or "ai"
-    return f"{p}{_b36(int(time.time() * 1000))}{secrets.token_hex(4)}"
+def unique_order_tag() -> str:
+    """FYERS orderTag (alphanumeric, <=30 chars) unique to one order: "ai" + 16 chars."""
+    return f"ai{_b36(int(time.time() * 1000))}{secrets.token_hex(4)}"
+
+
+_IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
+
+
+def _placed_since(o: dict, since: float) -> bool:
+    """True if the orderbook entry's orderDateTime (IST, "09-Mar-2023 09:34:38") is at or
+    after `since` (epoch secs). Missing / unparseable time -> True (don't drop a candidate)."""
+    try:
+        t = dt.datetime.strptime(o["orderDateTime"], "%d-%b-%Y %H:%M:%S").replace(tzinfo=_IST)
+    except (KeyError, TypeError, ValueError):
+        return True
+    return t.timestamp() >= since
 
 
 class FyersClient:
@@ -262,9 +275,10 @@ class FyersClient:
         expiries that would otherwise fail live with code -300. This runs for
         dry-run too, so a dry-run faithfully proves the symbol is real.
 
-        Works on a copy of `order` (the caller's dict is never changed). Every order
-        gets a unique `orderTag` (a user tag becomes its prefix), returned as
-        result["orderTag"], so an unclear outcome can be matched in the orderbook.
+        Works on a copy of `order` (the caller's dict is never changed). A supplied
+        `orderTag` is sent unchanged; an untagged order gets a generated unique tag.
+        The tag sent is returned as result["orderTag"], so an unclear outcome can be
+        matched in the orderbook (by tag + symbol/side/qty + time for reused tags).
         """
         order = dict(order)
         required = {"symbol", "qty", "type", "side", "productType"}
@@ -293,9 +307,10 @@ class FyersClient:
         order.setdefault("disclosedQty", 0)
         order.setdefault("validity", "DAY")
         order.setdefault("offlineOrder", False)
-        # FYERS: tags not allowed on BO/CO.
-        if order["productType"] not in ("BO", "CO"):
-            order["orderTag"] = unique_order_tag(str(order.get("orderTag") or ""))
+        # A supplied orderTag is sent exactly as given. Only an untagged order gets a
+        # generated unique tag (FYERS: tags not allowed on BO/CO).
+        if not order.get("orderTag") and order["productType"] not in ("BO", "CO"):
+            order["orderTag"] = unique_order_tag()
         tag = order.get("orderTag")
 
         if dry_run:
@@ -306,9 +321,10 @@ class FyersClient:
             _tl().log_order(order, result, dry_run=True, outcome="dry_run")
             return result
 
+        sent_at = time.time()
         result = self._write(
             "place", "POST", f"{API_BASE}/orders/sync", order,
-            verify=lambda: self._verify_place(tag),
+            verify=lambda: self._verify_place(order, sent_at),
             log=lambda outcome, res: _tl().log_order(order, res, dry_run=False, outcome=outcome))
         if isinstance(result, dict) and tag:
             result.setdefault("orderTag", tag)
@@ -354,7 +370,10 @@ class FyersClient:
                 raise
             amb, rejection = _Ambiguous(None, reason=f"rejected: {e}"), e
         else:
-            if result.get("code") == 201:  # request made, no acknowledgement
+            if not isinstance(result, dict) or result.get("s") not in ("ok", "error"):
+                # null / [] / unknown shape: the write may have gone through — never assume
+                amb = _Ambiguous(None, reason=f"unexpected response: {str(result)[:80]}")
+            elif result.get("code") == 201:  # request made, no acknowledgement
                 amb = _Ambiguous(None, reason="no acknowledgement (code 201)")
             elif result.get("s") == "ok":
                 log("submitted", result)
@@ -393,12 +412,21 @@ class FyersClient:
         return lambda outcome, res: _tl().log_event(
             event, {"payload": payload, "outcome": outcome, "result": res})
 
-    def _verify_place(self, tag: str | None):
+    def _verify_place(self, order: dict, sent_at: float):
+        tag = order.get("orderTag")
         if not tag:
             return None, None, "this order type has no tag, so it can't be matched — check fc.orderbook()"
-        found = self.find_orders_by_tag(tag)
+        # A caller's tag may be reused across orders: keep only same symbol/side/qty
+        # placed around or after this request (2 min allowance for clock drift).
+        found = [o for o in self.find_orders_by_tag(tag)
+                 if o.get("symbol") == order["symbol"] and o.get("side") == order["side"]
+                 and o.get("qty") == order["qty"] and _placed_since(o, sent_at - 120)]
         if not found:
             return None, None, f"no order with tag {tag} in the order book yet (it may still be in transit)"
+        if len(found) > 1:
+            ids = ", ".join(str(o.get("id")) for o in found)
+            return None, found, (f"{len(found)} recent orders match tag {tag} ({ids}) — "
+                                 f"can't tell which one is this request")
         o = found[0]
         st = ORDER_STATUS.get(o.get("status"), f"status {o.get('status')}")
         if o.get("status") == 5:

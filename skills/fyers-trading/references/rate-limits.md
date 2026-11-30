@@ -22,10 +22,20 @@ Limits depend on the user's **API plan** and the **API type**
   **Standard 1 / Prime 15** symbols.
 
 ### Practical pacing
-Add a small client-side throttle: **~4 req/s for data calls on Standard** (~8 req/s on
-Prime), plus exponential backoff on 429. A backtest's history-chunk loop counts against the
-data limits (50/min, 5,000/day on Standard) — pace it and cache candles to disk instead of
-re-downloading. `scripts/fyers_client.py` includes basic 429 handling.
+**Enforce every window, not just per-second** — the per-minute cap is usually the one that
+binds, and breaching it >3×/day blocks the user for the day. Pace to the tightest window:
+
+| Calls | Standard: sustained pace | Prime: sustained pace |
+|---|---|---|
+| Data (quotes, history, option chain) | **≤1 request every 1.3 s** (≈46/min < 50/min; bursts ≤5/s) | ≤8 req/s (≈480/min < 500/min) |
+| Transactions & user info | ≤3 req/s (≈180/min < 200/min) | ≤8 req/s |
+| Order ops | also ≤10/s | also ≤10/s |
+
+Use a limiter that tracks each window (e.g. one token bucket per window, or a sliding log of
+timestamps checked against 1 s / 60 s / day), plus exponential backoff on 429. Count the
+**daily** budget too: Standard data allows 5,000/day, so a backtest's history-chunk loop
+should cache candles to disk instead of re-downloading. `scripts/fyers_client.py` handles 429
+but does not pace for you.
 
 ## HTTP status codes
 `200` OK · `400` bad request · `401` auth error · `403` permission error · `429` rate

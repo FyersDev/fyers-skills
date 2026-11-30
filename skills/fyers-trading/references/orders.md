@@ -61,11 +61,13 @@ Every write (`place_order`, `cancel_order`, `activate_killswitch`) goes through 
 | → check settles it | prints `NOTE: …` to stderr, returns `{"verified": true, ...}` | `confirmed_after_check` / `rejected_after_check` |
 | → still unclear | raises `FyersOrderUnknown`; the message says what may have happened, the check result, and what to re-check | `unknown` |
 
-**Order tags:** `place_order()` works on a copy of your dict and always sends a unique
-`orderTag` (your tag, if any, becomes the prefix: `mybot` → `mybot<16 chars>`; ≤30 alphanumeric;
-none on BO/CO). The tag sent is returned as `result["orderTag"]` and `e.order_tag`. The
-orderbook returns tags **prefixed**, e.g. `"orderTag": "1:mybot…"` — `find_orders_by_tag()`
-ignores the prefix.
+**Order tags:** `place_order()` works on a copy of your dict. **A tag you supply is sent
+unchanged.** An untagged order gets a generated unique tag (`ai` + 16 chars; none on BO/CO).
+The tag sent is returned as `result["orderTag"]` and `e.order_tag`. The orderbook returns
+tags **prefixed**, e.g. `"orderTag": "1:mybot"` — `find_orders_by_tag()` ignores the prefix.
+If you reuse one tag for many orders, the automatic check only accepts a match with the same
+symbol/side/qty placed around this request; if several match, it reports them and leaves the
+outcome UNKNOWN rather than guess. For the most reliable check, use one tag per order.
 ```python
 try:
     r = fc.place_order(order, dry_run=False)          # r["orderTag"] = tag actually sent
