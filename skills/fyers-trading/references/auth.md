@@ -1,8 +1,9 @@
 # FYERS v3 Authentication (OAuth)
 
 Base host: `https://api-t1.fyers.in`. Auth is a two-step OAuth flow that yields a
-daily `access_token`. **The access token expires (end of trading day); regenerate it
-each day.** Errors `-8`, `-15`, `-16`, `-17` (or HTTP 401) mean the token is invalid/
+daily `access_token`. **Access tokens expire daily at 6:30 AM IST. Log in after 6:30 AM
+— a token generated earlier dies at 6:30** (source:
+https://fyers.in/api-docs/v3/api/authentication/individual-app/validate-auth-code/). Errors `-8`, `-15`, `-16`, `-17` (or HTTP 401) mean the token is invalid/
 expired — re-login, don't retry.
 
 ## App credentials (from https://myapi.fyers.in/dashboard/)
@@ -23,8 +24,7 @@ flow with the user in chat rather than telling them to go run a script alone:
    `OK`, you're done — report that and move on.
 2. **Scaffold `.env`, don't fill it.** If `.env` doesn't exist in the project folder,
    create it with the same keys as `.env.example` (`FYERS_APP_ID`, `FYERS_SECRET_ID`,
-   `FYERS_REDIRECT_URI`, plus `FYERS_PIN` only if the refresh-token flow is needed) but
-   **leave every value blank**. Never write a secret value into the file yourself, and
+   `FYERS_REDIRECT_URI`) but **leave every value blank**. Never write a secret value into the file yourself, and
    never ask the user to paste a secret value into chat.
 3. **Wait for the user.** Ask them to open `.env` and fill in the values themselves,
    directly in the file, then tell you when they've done it (e.g. "done"). Do not
@@ -92,21 +92,10 @@ Authorization: <app_id>:<access_token>
 e.g. `Authorization: SPXXXXE7-100:eyJ0eXAi...`. The Python SDK builds this from
 `client_id` + `token`.
 
-## Refresh token (POST) — limited
+## Refresh token
 
-```
-POST https://api-t1.fyers.in/api/v3/validate-refresh-token
-{
-  "grant_type": "refresh_token",
-  "appIdHash": "<sha256(app_id:secret_id)>",
-  "refresh_token": "<refresh_token>",
-  "pin": "<user_pin>"
-}
-```
-Returns a new `access_token` only (no new refresh_token). Refresh token validity is
-**15 days**. **Caveat:** the docs note the refresh-token flow may be discontinued —
-treat daily re-login (Step 1+2) as the reliable path and verify refresh against the
-live docs before depending on it.
+FYERS no longer documents a refresh-token flow. The `refresh_token` field in the Step 2
+response is not usable on its own — log in daily (Step 1 + 2). Don't ask for the user's PIN.
 
 ## Python SDK
 

@@ -47,12 +47,15 @@ real-money safety rules below.
    code `-300`. `fyers_client.place_order()` enforces this by default.
 4. **Confirm before going live.** Before running anything that places/modifies/
    cancels real orders, state plainly what it will do and have the user confirm.
-5. **Respect rate limits:** 10 req/sec, 200 req/min, 100,000 req/day; order ops ≤10/sec
-   (HTTP 429 → honor `Retry-After`). Breach the per-minute cap >3×/day → blocked all day.
+5. **Respect rate limits — they depend on the user's plan** (ask; assume Standard).
+   Data APIs on Standard: 5/s, 50/min, 5,000/day (Prime is higher). Transactions: 10/s,
+   200/min. Orders: ≤10/sec (HTTP 429 → honor `Retry-After`). Breach the per-minute cap
+   >3×/day → blocked all day. See `references/rate-limits.md`.
    **Never auto-retry an order on 5xx/timeout** — it may already be live. Check the
    orderbook by `orderTag` first (`FyersOrderUnknown` → `find_orders_by_tag`).
 6. **Use WebSocket for live ticks**, never a polling loop on `/quotes`.
-7. **Tokens expire daily.** A 401 / code `-8`/`-15`/`-16`/`-17` means re-login, not retry.
+7. **Tokens expire daily at 6:30 AM IST.** Log in after 6:30 AM — a token made earlier
+   dies at 6:30. A 401 / code `-8`/`-15`/`-16`/`-17` means re-login, not retry.
 8. **Kill switch: never activate it on your own initiative**, and never wire it into
    generated bots as an automatic risk control unless the user explicitly asks. Before
    activating, show `killswitch_status()` (open positions, pending orders) and get the user's
@@ -110,8 +113,7 @@ rather than just pointing them at a script. Do this in the project folder:
    ```
 2. **If missing/401 and `.env` doesn't exist yet**, scaffold it yourself: create `.env`
    in the project folder with the same keys as `.env.example` (`FYERS_APP_ID`,
-   `FYERS_SECRET_ID`, `FYERS_REDIRECT_URI`, and `FYERS_PIN` only if the refresh-token flow
-   is needed) present but with **blank values** — never write secret values into the file,
+   `FYERS_SECRET_ID`, `FYERS_REDIRECT_URI`) present but with **blank values** — never write secret values into the file,
    and never ask the user to paste secret values into chat. Then ask the user to open
    `.env` themselves and fill in the values, and **wait for their explicit confirmation**
    (e.g. "done" / "filled in") before doing anything else. Do not guess and continue.
@@ -134,7 +136,7 @@ for users who opt out of the conversational default: **`references/auth.md`**.
 | User wants… | Load this reference | Use |
 |---|---|---|
 | Set up / install the skill, venv, dependencies | `references/setup.md` | — |
-| Login / token / OAuth / refresh | `references/auth.md` | `scripts/fyers_login.py` |
+| Login / token / OAuth | `references/auth.md` | `scripts/fyers_login.py` |
 | Quotes, depth, history, market status | `references/market-data.md` | `scripts/fyers_client.py` |
 | Option chain, greeks, IV, PCR, expiry selection, ATM/ITM/OTM, max pain | `references/market-data.md` | `scripts/fyers_client.py` + `scripts/option_chain.py` |
 | Place / modify / cancel / GTT / smart orders, positions, kill switch | `references/orders.md` | `scripts/fyers_client.py` |

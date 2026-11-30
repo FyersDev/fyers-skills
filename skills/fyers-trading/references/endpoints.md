@@ -115,7 +115,8 @@ Available Balance.
 - **side**: `1` Buy · `-1` Sell.
 - **productType**: `CNC` (equity delivery) · `INTRADAY` · `MARGIN` (derivatives CF) ·
   `CO` (cover, stopLoss in points, mult of 0.05) · `BO` (bracket, stopLoss+takeProfit in ₹)
-  · `MTF`.
+  · `MTF`. ⚠️ **CO and BO are deprecated by FYERS** (changelog 02 Aug 2026) — don't use
+  them in new code.
 - **validity**: `DAY` · `IOC`.
 - **offlineOrder**: `false` = normal (market hours) · `true` = AMO.
 - **order status**: `1` Cancelled · `2` Traded/Filled · `3` (reserved) · `4` Transit ·

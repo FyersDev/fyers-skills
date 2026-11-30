@@ -2,24 +2,30 @@
 
 ## Rate limits
 
-| Window | Limit |
-|---|---|
-| Per second | 10 requests |
-| Per minute | 200 requests |
-| Per day | 100,000 (1 lakh) requests |
-| Order ops/sec | 10 (place + modify + cancel combined) |
+Limits depend on the user's **API plan** and the **API type**
+(source: https://fyers.in/api-docs/v3/getting-started/plans-and-limits/):
 
-- Exceed → **HTTP 429**. Order ops return `Retry-After` (seconds) and `X-Retry-After-Ms`
-  (ms) headers — honor them.
+| API type | Standard | Prime |
+|---|---|---|
+| Data (quotes, depth, history, option chain) | 5/s · 50/min · 5,000/day | 10/s · 500/min · 5,00,000/day |
+| Transactions & user info (orders, positions, funds, …) | 10/s · 200/min · 1,00,000/day | 10/s · 500/min · 5,00,000/day |
+| Order ops (place + modify + cancel combined) | 10/s | 10/s |
+
+**Ask the user which plan they're on. If unknown, assume Standard.**
+
+- Exceed → **HTTP 429** / code `-429` (Standard plan: `-360`). Order ops return
+  `Retry-After` (seconds) and `X-Retry-After-Ms` (ms) headers — honor them.
 - Breaching the **per-minute** cap **more than 3 times in a day** gets the user **blocked
   for the rest of the day**. Build conservative pacing.
 - **Don't poll for live prices** — use the data WebSocket (see `references/websocket.md`).
-- WebSocket: data socket ≤5000 symbols/connection; TBT socket 3 connections/user, 5
-  symbols/connection.
+- WebSocket: data socket **Standard 100 / Prime 5,000** symbols per connection; TBT socket
+  **Standard 1 / Prime 15** symbols.
 
 ### Practical pacing
-Add a small client-side throttle (e.g. a token bucket at ~8 req/s) and exponential backoff
-on 429. `scripts/fyers_client.py` includes basic 429 handling.
+Add a small client-side throttle: **~4 req/s for data calls on Standard** (~8 req/s on
+Prime), plus exponential backoff on 429. A backtest's history-chunk loop counts against the
+data limits (50/min, 5,000/day on Standard) — pace it and cache candles to disk instead of
+re-downloading. `scripts/fyers_client.py` includes basic 429 handling.
 
 ## HTTP status codes
 `200` OK · `400` bad request · `401` auth error · `403` permission error · `429` rate
@@ -38,6 +44,7 @@ limited (possibly blocked) · `500` server error.
 | -99 | Order rejected | Read rejection `message` |
 | -300 | Invalid symbol | URL-encode specials (`M&M`→`M%26M`); verify vs master |
 | -352 | Invalid App ID / no position to exit | Check creds / state |
+| -360 | Standard-plan API rate limit exceeded | Back off; Prime has higher limits |
 | -429 | API rate limit exceeded | Back off |
 
 ## Success codes

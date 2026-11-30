@@ -29,7 +29,7 @@ skills/
     requirements.txt        #   Default deps for generated strategy/bot/backtest code
     references/             #   Loaded on demand (progressive disclosure)
       setup.md              #     venv + install steps, package list, troubleshooting
-      auth.md               #     OAuth v3 flow, appIdHash, daily token, refresh
+      auth.md               #     OAuth v3 flow, appIdHash, daily token
       endpoints.md          #     Full path + payload + ENUM CODE catalog
       symbols.md            #     Symbol format (eq/fut/opt, weekly vs monthly), masters
       market-data.md        #     quotes / depth / history / option chain / status
@@ -38,7 +38,7 @@ skills/
       backtesting.md        #     candles -> DataFrame -> strategy -> costs/pitfalls
       indicators.md         #     TA-Lib install + indicator wrappers reference
       quantstats.md         #     QuantStats install + tear-sheet / risk-metrics reference
-      rate-limits.md        #     10/s, 200/min, 100k/day; error codes; retry policy
+      rate-limits.md        #     plan-based limits (Standard/Prime); error codes; retry policy
     scripts/
       fyers_login.py        #     OAuth login + daily token cache (~/.fyers/token.json)
       fyers_client.py       #     reusable REST client (dry-run orders, 429 backoff)
@@ -94,9 +94,10 @@ The skill enforces these in any code it generates:
 - Secrets via environment variables only — never hardcoded or committed.
 - **Order placement is dry-run by default**; live trading needs an explicit opt-in.
 - Confirm before any live place/modify/cancel.
-- Respect rate limits (10/s · 200/min · 100k/day; order ops ≤10/s).
+- Respect rate limits — they depend on your API plan (Standard data APIs: 5/s · 50/min ·
+  5,000/day; order ops ≤10/s). See `references/rate-limits.md`.
 - Use WebSocket for live ticks, not polling.
-- Tokens expire daily — a 401 means re-login, not retry.
+- Tokens expire daily at 6:30 AM IST — log in after 6:30. A 401 means re-login, not retry.
 
 ## Installing the skill
 
@@ -165,10 +166,10 @@ python -m py_compile skills/fyers-trading/scripts/*.py skills/fyers-supercharge/
 
 - Built against FYERS API **v3** (`api-t1.fyers.in`). Span-margin and EDIS still use v2
   (`api.fyers.in/api/v2`).
-- The exact access-token TTL isn't published; `fyers_login.py --check` verifies liveness
-  by calling `/profile` rather than guessing an expiry.
-- The refresh-token flow may be discontinued by FYERS — daily re-login is the reliable
-  path. Verify against the live docs (https://myapi.fyers.in/docsv3) if you depend on it.
+- Access tokens expire daily at 6:30 AM IST; `fyers_login.py --check` verifies liveness
+  by calling `/profile` rather than trusting the clock.
+- FYERS no longer documents a refresh-token flow — log in daily. Live docs:
+  https://fyers.in/api-docs/v3/
 - For WebSocket streaming, install the official SDK: `pip install fyers-apiv3`.
 
 ## License

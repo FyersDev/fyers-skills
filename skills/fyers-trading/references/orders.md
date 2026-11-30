@@ -40,6 +40,8 @@ Field rules:
 - `productType`: `CNC` equity delivery · `INTRADAY` · `MARGIN` derivatives carry-forward
   · `CO` (stopLoss mandatory, in **points**, multiple of 0.05; validity DAY; disclosedQty 0)
   · `BO` (stopLoss + takeProfit mandatory, in **rupees**; validity DAY) · `MTF` (needs activation).
+  ⚠️ **CO and BO are deprecated by FYERS** (changelog 02 Aug 2026) — don't use them in new
+  code; for stop-loss/target on an open position use the positions SL/TP modify instead.
 - `orderTag`: alphanumeric 1–30 chars; not for BO/CO; can't be the clientId or "Untagged".
 - `isSliceOrder: true` auto-slices large F&O orders (NSE CM/NFO/BFO only, ≤10 slices).
 
