@@ -120,20 +120,47 @@ def _slices(result) -> list[dict] | None:
 
 
 _LIVE = {2, 4, 6}  # filled, in transit, pending — the order (slice) is or was live
+_EXECUTED = ("placed", "partially_filled")  # outcomes where some quantity is (or may be) live
+
+
+def _qty(v) -> int:
+    try:
+        return int(float(v))
+    except (TypeError, ValueError):
+        return 0
 
 
 def _book_slice(o: dict) -> dict:
-    """An orderbook entry in the same {id, outcome, message} shape as a slice response."""
-    st = o.get("status")
-    outcome = "placed" if st in _LIVE else ORDER_STATUS.get(st, "unclear")
-    return {"id": o.get("id"), "outcome": outcome, "message": o.get("message") or ""}
+    """An orderbook entry in the same {id, outcome, message} shape as a slice response.
+    An order that is cancelled / expired / rejected but has filledQty > 0 was partly
+    EXECUTED — outcome "partially_filled", never a plain rejection."""
+    st, filled = o.get("status"), _qty(o.get("filledQty"))
+    if st in _LIVE:
+        outcome = "placed"
+    elif filled > 0:
+        outcome = "partially_filled"
+    else:
+        outcome = ORDER_STATUS.get(st, "unclear")
+    return {"id": o.get("id"), "outcome": outcome, "message": o.get("message") or "",
+            "filledQty": filled, "qty": _qty(o.get("qty"))}
+
+
+def _describe(o: dict) -> str:
+    """'id (status, 50/100 filled)' for messages."""
+    s = _book_slice(o)
+    label = ORDER_STATUS.get(o.get("status"), o.get("status"))
+    return f"{s['id']} ({label}" + (f", {s['filledQty']}/{s['qty']} filled" if s["filledQty"] else "") + ")"
 
 
 def _slice_contract(slices: list[dict]) -> dict:
-    """One result contract for sliced orders, however reached: `ids` = live slices only,
-    `id` = first live slice (never a rejected one), `slices` = every slice's outcome."""
-    live = [s["id"] for s in slices if s["outcome"] == "placed"]
-    return {"ids": live, "id": live[0] if live else None, "slices": slices}
+    """One result contract for sliced orders, however reached: `ids` = slices with executed
+    or live quantity only, `id` = the first of those (never a rejected one), `slices` =
+    every slice's outcome, `filledQty` = total filled when the order book reported it."""
+    live = [s["id"] for s in slices if s["outcome"] in _EXECUTED]
+    out = {"ids": live, "id": live[0] if live else None, "slices": slices}
+    if any("filledQty" in s for s in slices):
+        out["filledQty"] = sum(s.get("filledQty", 0) for s in slices)
+    return out
 
 
 def _tl():
@@ -444,6 +471,8 @@ class FyersClient:
                    "verified": True, "data": data}
             if isinstance(data, dict) and data.get("id") is not None:
                 out["id"] = data["id"]  # same shape as a normal success
+                if "filledQty" in data:
+                    out["filledQty"] = _qty(data["filledQty"])
             elif isinstance(data, list):  # several orders (slices): same contract as a direct reply
                 out.update(_slice_contract([_book_slice(o) for o in data]))
             print(f"NOTE: {out['message']}", file=sys.stderr)
@@ -498,8 +527,7 @@ class FyersClient:
         if not tag:
             return None, None, "this order type has no tag, so it can't be matched — check fc.orderbook()"
         found = self.find_orders_by_tag(tag)
-        listed = ", ".join(f"{o.get('id')} ({ORDER_STATUS.get(o.get('status'), o.get('status'))})"
-                           for o in found) or "none yet"
+        listed = ", ".join(_describe(o) for o in found) or "none yet"
         if not tag_is_ours:
             return None, found or None, (f"tag {tag} is your own and may be reused, so this attempt "
                                          f"can't be proven — orders with it today: {listed}")
@@ -517,23 +545,28 @@ class FyersClient:
         outcomes = [_book_slice(o)["outcome"] for o in found]
         if "unclear" in outcomes:
             return None, found, f"order status not recognised: {listed}"
-        data = found[0] if need == 1 else found
-        live = outcomes.count("placed")
-        if live == 0:
+        # A sliced order always gets the list (ids/slices) shape, even with one slice.
+        data = found if (is_slice or expected) else found[0]
+        executed = sum(x in _EXECUTED for x in outcomes)
+        if executed == 0:
             reasons = "; ".join(f"order {o.get('id')} was {_book_slice(o)['outcome']}: "
                                 f"{o.get('message') or 'no reason given'}" for o in found)
             return "rejected", data, reasons
-        if live < len(found):
-            return "partial", data, f"some orders with tag {tag} are not live: {listed}"
+        if executed < len(found) or "partially_filled" in outcomes:
+            filled = sum(_book_slice(o)["filledQty"] for o in found)
+            return "partial", data, (f"partly executed — {listed}; filled quantity so far: {filled}. "
+                                     f"Do not resend the full quantity")
         return "confirmed", data, f"in the order book: {listed}"
 
     def _verify_cancel(self, order_id: str):
         o = self.find_order(order_id)
         if o is None:
             return None, None, f"order {order_id} is not in today's order book"
-        st = o.get("status")
+        st, filled = o.get("status"), _qty(o.get("filledQty"))
         if st == 1:
-            return "confirmed", o, f"order {order_id} is cancelled"
+            return "confirmed", o, (f"order {order_id} is cancelled" +
+                                    (f" — but {filled} of {_qty(o.get('qty'))} were filled before "
+                                     f"the cancel (that quantity is executed)" if filled else ""))
         if st in (2, 5, 7):
             return "rejected", o, (f"order {order_id} is {ORDER_STATUS[st].upper()} — "
                                    f"there was nothing left to cancel")

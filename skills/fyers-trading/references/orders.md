@@ -51,6 +51,12 @@ Field rules:
   plus `ids` (live slice IDs only), `id` (first live slice — never a rejected one) and
   `slices` (`[{id, outcome, message}]`). The same contract is used when the result is reached
   through the order-book check.
+  - **Partial fills are executions, not rejections.** If the check finds an order (or slice)
+    that is cancelled / expired / rejected but has `filledQty > 0`, the result is
+    `s: "partial"` with `filledQty` and a "Do not resend the full quantity" message; that
+    slice's outcome is `partially_filled` and its id is in `ids`. Only orders with no fill
+    count as rejected.
+  - A sliced order always returns `id` / `ids` / `slices`, even with a single slice.
   - A slice with a **5xx `statusCode` is unclear** even if its body says `error` — it may
     have gone through — so it goes to the check, not counted as rejected.
   - **A sliced order settles from the order book only when every slice is accounted for**:

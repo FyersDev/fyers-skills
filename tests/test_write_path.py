@@ -187,6 +187,27 @@ class PlaceOrderTests(_Base):
         self.assertIn("order 9 was rejected: RMS: margin", r["message"])
         self.assertEqual(self.last_log()["outcome"], "rejected_after_check")
 
+    def test_partial_fill_then_cancelled_is_partial_not_rejected(self):
+        # Finding: an order partly filled before cancellation must never read as a rejection.
+        for status in (1, 7, 5):  # cancelled / expired / rejected, each with a partial fill
+            with self.subTest(status=status):
+                fake = Fake(write=[self.remember_tag_then(_http(504))],
+                            get=[lambda req, st=status: book(entry(
+                                self.tag, id="9", status=st, qty=100, filledQty=50))])
+                r = self.place(fake, dict(ORDER, qty=100))
+                self.assertEqual((r["s"], r["id"], r["filledQty"]), ("partial", "9", 50))
+                self.assertIn("50/100 filled", r["message"])
+                self.assertIn("Do not resend the full quantity", r["message"])
+                self.assertIn("NOTE: Order PARTIAL", self.err.getvalue())
+                self.assertEqual(self.last_log()["outcome"], "partial_after_check")
+
+    def test_unfilled_rejection_is_still_rejected(self):
+        fake = Fake(write=[self.remember_tag_then(_http(504))],
+                    get=[lambda req: book(entry(self.tag, id="9", status=5, filledQty=0))])
+        r = self.place(fake)
+        self.assertEqual((r["s"], r["filledQty"]), ("error", 0))
+        self.assertEqual(self.last_log()["outcome"], "rejected_after_check")
+
     def test_supplied_tag_earlier_rejection_stays_unknown(self):
         # Earlier attempt with the same tag was rejected; THIS attempt is still in transit.
         # Must NOT report "rejected" (that would invite a duplicate resubmission).
@@ -392,6 +413,24 @@ class SlicedOrderTests(_Base):
         self.assertEqual([(s["id"], s["outcome"]) for s in r["slices"]], [("1", "rejected"), ("2", "placed")])
         self.assertEqual(self.last_log()["outcome"], "partial_after_check")
 
+    def test_reconciled_one_slice_order_keeps_ids_and_slices(self):
+        # Finding: a one-slice order settled by the check must still return ids/slices.
+        fake = Fake(write=[self.remember_tag_then(sliced({"statusCode": 504}))],
+                    get=[lambda req: book(entry(self.tag, id="1", status=6))])
+        r = self.place_sliced(fake)
+        self.assertEqual((r["s"], r["id"], r["ids"]), ("ok", "1", ["1"]))
+        self.assertEqual([s["outcome"] for s in r["slices"]], ["placed"])
+
+    def test_sliced_partial_fill_counts_as_executed(self):
+        def found(req):
+            return book(entry(self.tag, id="1", status=5, filledQty=0),
+                        entry(self.tag, id="2", status=1, qty=1800, filledQty=900))
+        fake = Fake(write=[self.remember_tag_then(sliced({"statusCode": 504}, {"statusCode": 504}))],
+                    get=[found])
+        r = self.place_sliced(fake)
+        self.assertEqual((r["s"], r["id"], r["ids"], r["filledQty"]), ("partial", "2", ["2"], 900))
+        self.assertEqual([s["outcome"] for s in r["slices"]], ["rejected", "partially_filled"])
+
     def test_direct_and_reconciled_results_share_the_contract(self):
         direct = self.place_sliced(Fake(write=[sliced(slice_rej(), slice_ok("2"))]))
         bad = {"statusCode": 504}
@@ -426,6 +465,12 @@ class CancelTests(_Base):
         self.assertIn("still OPEN (pending)", msg)
         self.assertEqual(fake.n("DELETE"), 1)
         self.assertEqual(self.last_log()["data"]["outcome"], "unknown")
+
+    def test_cancelled_after_partial_fill_reports_filled_qty(self):
+        r = self.cancel(Fake(write=[_http(500)],
+                             get=[book({"id": "7", "status": 1, "qty": 100, "filledQty": 40})]))
+        self.assertEqual((r["s"], r["filledQty"]), ("ok", 40))
+        self.assertIn("40 of 100 were filled before the cancel", r["message"])
 
     def test_success_logged(self):
         self.cancel(Fake(write=[{"s": "ok", "code": 1103, "id": "7"}]))
