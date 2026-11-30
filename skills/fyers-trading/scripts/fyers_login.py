@@ -24,6 +24,7 @@ cached token straight into fyersModel.FyersModel(...).
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import hashlib
 import json
 import os
@@ -36,6 +37,7 @@ from pathlib import Path
 
 API_BASE = "https://api-t1.fyers.in/api/v3"
 TOKEN_PATH = Path(os.path.expanduser("~/.fyers/token.json"))
+IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
 
 # FYERS' edge rejects requests carrying urllib's default User-Agent
 # ("Python-urllib/x.y") with a bare 403 before credentials are even checked.
@@ -124,8 +126,8 @@ def load_token() -> dict | None:
 def token_is_valid(tok: dict | None) -> bool:
     """Best-effort liveness check: call /profile with the cached token.
 
-    FYERS tokens expire end-of-day; there is no documented TTL, so we verify by
-    a cheap authenticated request rather than guessing an expiry time.
+    FYERS tokens expire daily at 6:30 AM IST; rather than trusting the clock, we
+    verify with a cheap authenticated request.
     """
     if not tok or not tok.get("access_token") or not tok.get("app_id"):
         return False
@@ -171,7 +173,16 @@ def interactive_login() -> dict:
 
     save_token(app_id, resp["access_token"], resp.get("refresh_token"))
     print(f"\nOK: access_token cached to {TOKEN_PATH}")
+    if _before_expiry_cutoff():
+        print("WARNING: logged in before 6:30 AM IST — this token expires at 6:30 AM. "
+              "Log in again after 6:30 AM for a token that lasts the trading day.")
     return resp
+
+
+def _before_expiry_cutoff(now: dt.datetime | None = None) -> bool:
+    """True if it's before 06:30 IST, when FYERS expires every access token."""
+    ist = (now or dt.datetime.now(dt.timezone.utc)).astimezone(IST)
+    return ist.time() < dt.time(6, 30)
 
 
 def main() -> int:

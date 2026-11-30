@@ -18,6 +18,8 @@ Response envelope: success `{"s":"ok","code":200,...}`; error `{"s":"error","cod
 | Funds | GET | `/api/v3/funds` |
 | Holdings | GET | `/api/v3/holdings` |
 | Logout | POST | `/api/v3/logout` |
+| Kill switch status | GET | `/api/v3/killswitch/status` |
+| Kill switch activate ⚠️ blocks trading until next trading day | POST | `/api/v3/killswitch/activate` (body `{}`) |
 
 `funds.fund_limit[].id`: 1 Total Balance · 2 Utilized · 3 Clear Balance · 4 Realized P&L
 · 5 Collaterals · 6 Fund Transfer · 7 Receivables · 8 Adhoc Limit · 9 Limit at SOD · 10
@@ -26,7 +28,7 @@ Available Balance.
 ### Transaction info
 | What | Method | Path | Notes |
 |---|---|---|---|
-| Orderbook | GET | `/api/v3/orders` | `?id=<orderId>` or `?order_tag=1:Tag` |
+| Orderbook | GET | `/api/v3/orders` | `?id=<orderId>` or `?order_tag=1:Tag`. Response tags are prefixed: `"orderTag": "1:Tag"` |
 | Tradebook | GET | `/api/v3/tradebook` | |
 | Positions | GET | `/api/v3/positions` | |
 
@@ -113,7 +115,8 @@ Available Balance.
 - **side**: `1` Buy · `-1` Sell.
 - **productType**: `CNC` (equity delivery) · `INTRADAY` · `MARGIN` (derivatives CF) ·
   `CO` (cover, stopLoss in points, mult of 0.05) · `BO` (bracket, stopLoss+takeProfit in ₹)
-  · `MTF`.
+  · `MTF`. ⚠️ **CO and BO are deprecated by FYERS** (changelog 02 Aug 2026) — don't use
+  them in new code.
 - **validity**: `DAY` · `IOC`.
 - **offlineOrder**: `false` = normal (market hours) · `true` = AMO.
 - **order status**: `1` Cancelled · `2` Traded/Filled · `3` (reserved) · `4` Transit ·

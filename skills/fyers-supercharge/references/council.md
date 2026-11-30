@@ -61,8 +61,8 @@ For each seat: **Domain** (what it studies), **Mandate** (what it proposes), **O
 ## Execution Strategist
 
 - **Domain:** real-world tradability — slippage, costs, fills, order types, rate-limit cadence.
-- **Mandate:** keep the strategy executable under FYERS limits (10/s · 200/min · 100k/day) and
-  honest about costs. Bridges into `fyers-trading`'s orders/rate-limits references.
+- **Mandate:** keep the strategy executable under the user's FYERS plan limits (Standard
+  data APIs: 5/s · 50/min · 5,000/day; orders ≤10/s) and honest about costs. Bridges into `fyers-trading`'s orders/rate-limits references.
 - **Owned metrics:** execution_risk, net-of-cost return, turnover, orders/min feasibility.
 - **Veto:** infeasibility — can block a proposal that can't be executed within broker/rate limits.
 
