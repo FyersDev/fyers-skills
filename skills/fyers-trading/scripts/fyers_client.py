@@ -67,11 +67,13 @@ class FyersOrderUnknown(RuntimeError):
     """A write (place / cancel / kill switch) MAY have been executed; one automatic
     read-only check could not settle it. Never resend blindly."""
     def __init__(self, kind: str, payload: dict | None, http_code: int | None = None,
-                 server_said: str = "", check_result: str = "", cause: str = ""):
+                 server_said: str = "", check_result: str = "", cause: str = "", *,
+                 slices: list[dict] | None = None):
         p = payload or {}
         self.kind, self.payload, self.http_code = kind, payload, http_code
         self.order_tag = p.get("orderTag")
         self.check_result = check_result
+        self.slices = slices or []
         cause = cause or (f"HTTP {http_code}" if http_code else "no response")
         if kind == "place":
             side = {1: "BUY", -1: "SELL"}.get(p.get("side"), "order")
@@ -87,6 +89,9 @@ class FyersOrderUnknown(RuntimeError):
         lines = [f"{_KIND_TITLE.get(kind, 'Request')} status UNKNOWN ({cause}): {what}"]
         if check_result:
             lines.append(f"Checked once: {check_result}.")
+        acknowledged = [str(s["id"]) for s in self.slices if s["outcome"] == "placed"]
+        if acknowledged:
+            lines.append(f"FYERS acknowledged slice IDs: {', '.join(acknowledged)}.")
         lines.append(f"Do not resend. Re-check: {recheck}")
         if server_said.strip():
             lines.append(f"Server said: {server_said.strip()}")
@@ -484,8 +489,12 @@ class FyersClient:
                 return rejection
             log("error", rejection)
             raise rejection
-        exc = FyersOrderUnknown(kind, payload, amb.http_code, amb.server_said, text, amb.cause)
-        log("unknown", exc)
+        exc = FyersOrderUnknown(kind, payload, amb.http_code, amb.server_said, text, amb.cause,
+                                slices=getattr(amb, "slices", None))
+        if exc.slices:
+            log("unknown", {"s": "unknown", "message": str(exc), **_slice_contract(exc.slices)})
+        else:
+            log("unknown", exc)
         raise exc from amb
 
     @staticmethod

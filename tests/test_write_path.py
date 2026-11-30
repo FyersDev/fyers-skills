@@ -372,6 +372,21 @@ class SlicedOrderTests(_Base):
         self.assertIn("1 of 2 expected orders with tag", msg)
         self.assertEqual(self.last_log()["outcome"], "unknown")
 
+    def test_unknown_sliced_order_preserves_acknowledged_slice(self):
+        fake = Fake(write=[sliced(slice_ok("ack-123"), {"statusCode": 504})], get=[book()])
+        with self.assertRaises(fyers_client.FyersOrderUnknown) as cm:
+            self.place_sliced(fake, orderTag="shared")
+
+        self.assertIn("ack-123", str(cm.exception))
+        self.assertIn("Do not resend", str(cm.exception))
+        self.assertEqual([(s["id"], s["outcome"]) for s in cm.exception.slices],
+                         [("ack-123", "placed"), (None, "unclear")])
+        record = self.last_log()
+        self.assertEqual(record["outcome"], "unknown")
+        self.assertEqual(record["result"]["ids"], ["ack-123"])
+        self.assertEqual(record["result"]["slices"], cm.exception.slices)
+        self.assertEqual((fake.n("POST"), fake.n("GET")), (1, 1))
+
     def test_502_on_sliced_order_never_settles(self):
         # Finding: after a 502 the slice count is unknown. Neither a visible rejection nor
         # visible live slices prove the whole submission — others may still be in transit.
