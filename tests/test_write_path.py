@@ -559,6 +559,64 @@ class KillSwitchTests(_Base):
         self.assertEqual(self.last_log()["data"]["outcome"], "rejected")
 
 
+# --- a FAILED check read is never "nothing found" ----------------------------
+READ_FAILURES = {
+    "s_error": {"s": "error", "code": -16, "message": "Could not authenticate"},
+    "null": b"null",
+    "no_envelope": {"orderBook": []},          # no s: not provably a successful read
+    "orderBook_not_list": {"s": "ok", "orderBook": "oops"},
+}
+
+
+class FailedReadTests(_Base):
+    def assert_could_not_check(self, exc, *forbidden):
+        msg = str(exc)
+        self.assertIn("could not check (FyersReadError: could not read the", msg)
+        for f in forbidden:
+            self.assertNotIn(f, msg)
+
+    def test_place_check_read_fails(self):
+        for name, bad in READ_FAILURES.items():
+            with self.subTest(name):
+                fake = Fake(write=[_http(502)], get=[bad])
+                with self.assertRaises(fyers_client.FyersOrderUnknown) as cm:
+                    self.place(fake)
+                self.assert_could_not_check(cm.exception, "no order with tag", "in the order book yet")
+                self.assertEqual(fake.n("POST"), 1)
+                self.assertEqual(self.last_log()["outcome"], "unknown")
+
+    def test_cancel_check_read_fails(self):
+        fake = Fake(write=[_http(500)], get=[READ_FAILURES["s_error"]])
+        with self.assertRaises(fyers_client.FyersOrderUnknown) as cm:
+            self.call(fake, lambda: self.fc.cancel_order("7", dry_run=False))
+        self.assert_could_not_check(cm.exception, "not in today's order book")
+        self.assertIn("code -16 Could not authenticate", str(cm.exception))
+
+    def test_killswitch_check_read_fails(self):
+        for name in ("s_error", "null", "no_envelope"):
+            with self.subTest(name):
+                bad = {"killswitch": True} if name == "no_envelope" else READ_FAILURES[name]
+                fake = Fake(write=[urllib.error.URLError(TimeoutError("timed out"))], get=[bad])
+                with self.assertRaises(fyers_client.FyersOrderUnknown) as cm:
+                    self.call(fake, lambda: self.fc.activate_killswitch(dry_run=False))
+                self.assert_could_not_check(cm.exception, "NOT active", "CONFIRMED")
+                self.assertIn("could not read the kill-switch status", str(cm.exception))
+
+    def test_manual_lookups_raise_instead_of_empty(self):
+        # what the error messages tell users to run: must never return [] / None for a failed read
+        for name, bad in READ_FAILURES.items():
+            with self.subTest(name):
+                with self.assertRaises(fyers_client.FyersReadError):
+                    self.call(Fake(get=[bad]), lambda: self.fc.find_orders_by_tag("abc"))
+                with self.assertRaises(fyers_client.FyersReadError):
+                    self.call(Fake(get=[bad]), lambda: self.fc.find_order("7"))
+
+    def test_successful_empty_book_is_still_empty(self):
+        self.assertEqual(self.call(Fake(get=[book()]), lambda: self.fc.find_orders_by_tag("abc")), [])
+        self.assertEqual(self.call(Fake(get=[{"s": "ok", "code": 200}]),
+                                   lambda: self.fc.find_order("7")), None)
+
+
 # --- audit summary ---------------------------------------------------------
 class SummaryTests(_Base):
     def test_summary_counts_new_outcomes(self):

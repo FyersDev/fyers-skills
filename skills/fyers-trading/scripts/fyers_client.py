@@ -54,6 +54,21 @@ class FyersNotSent(RuntimeError):
     """A write never reached FYERS (DNS failure / connection refused). Safe to retry."""
 
 
+class FyersReadError(RuntimeError):
+    """A read used to check an outcome (order book, kill-switch status) FAILED — FYERS
+    answered with s != "ok" or an unexpected body. Never treat it as "nothing found"."""
+
+
+def _ok(resp, what: str) -> dict:
+    """Return `resp` if it is a successful FYERS envelope, else raise FyersReadError.
+    FYERS reports many API errors as HTTP 200 + {"s": "error", ...}, which _get returns."""
+    if isinstance(resp, dict) and resp.get("s") == "ok":
+        return resp
+    detail = (f"code {resp.get('code')} {resp.get('message') or ''}".strip()
+              if isinstance(resp, dict) else f"unexpected response {str(resp)[:80]}")
+    raise FyersReadError(f"could not read the {what}: {detail}")
+
+
 class _Ambiguous(Exception):
     """Internal: a write may or may not have been executed. _write() turns this into
     a checked result or a FyersOrderUnknown — callers never see it."""
@@ -287,14 +302,23 @@ class FyersClient:
         """Today's orders whose tag is `tag`. FYERS returns tags prefixed (`"1:<tag>"`),
         so the prefix is ignored. Empty does NOT prove the order was never placed (it
         may be in transit) — re-check shortly or ask the user before resubmitting.
+        Raises FyersReadError if the order book can't be read (never returns [] for that).
         """
-        return [o for o in self.orderbook().get("orderBook", [])
+        return [o for o in self._orderbook_rows()
                 if str(o.get("orderTag", "")).split(":", 1)[-1] == tag]
 
     def find_order(self, order_id: str) -> dict | None:
-        """Today's order with this id, or None."""
-        return next((o for o in self.orderbook().get("orderBook", [])
+        """Today's order with this id, or None. Raises FyersReadError if the order book
+        can't be read (never returns None for that)."""
+        return next((o for o in self._orderbook_rows()
                      if str(o.get("id")) == str(order_id)), None)
+
+    def _orderbook_rows(self) -> list[dict]:
+        """Order book rows from a read that is known to have SUCCEEDED."""
+        rows = _ok(self.orderbook(), "order book").get("orderBook") or []
+        if not isinstance(rows, list):
+            raise FyersReadError(f"could not read the order book: orderBook is {type(rows).__name__}")
+        return rows
 
     # --- market data ----------------------------------------------------------
     def quotes(self, symbols: list[str]) -> dict:
@@ -582,7 +606,7 @@ class FyersClient:
         return None, o, f"order {order_id} is still OPEN ({ORDER_STATUS.get(st, st)})"
 
     def _verify_killswitch(self):
-        s = self.killswitch_status()
+        s = _ok(self.killswitch_status(), "kill-switch status")
         if s.get("killswitch") is True:
             return "confirmed", s, "the kill switch is active"
         return None, s, "the kill switch is NOT active"

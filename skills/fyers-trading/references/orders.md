@@ -95,11 +95,18 @@ try:
     r = fc.place_order(order, dry_run=False)          # r["orderTag"] = tag actually sent
 except FyersOrderUnknown as e:
     print(e)                                           # show the user the full message
-    found = fc.find_orders_by_tag(e.order_tag)         # [] may still mean "in transit"
+    try:
+        found = fc.find_orders_by_tag(e.order_tag)     # [] may still mean "in transit"
+    except FyersReadError as re:                       # the order book could NOT be read —
+        print(re)                                      # this is not "no order"; check again later
     # resubmit only on the user's explicit go-ahead
 except FyersNotSent as e:
     print(e)                                           # nothing reached FYERS; safe to retry
 ```
+`find_orders_by_tag()` / `find_order()` raise `FyersReadError` when FYERS answers with
+`s != "ok"` (FYERS often reports errors as HTTP 200 + `{"s":"error"}`) — they never return
+`[]` / `None` for a failed read. The automatic check reports the same case as
+`Checked once: could not check (FyersReadError: …)`, and the outcome stays UNKNOWN.
 Audit: `python scripts/trade_logger.py summary` counts `unknown_orders` (may be live — check)
 and `unknown_events` (cancel / kill switch).
 
