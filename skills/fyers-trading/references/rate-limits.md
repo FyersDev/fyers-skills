@@ -58,9 +58,13 @@ modified · `1103` cancelled · `1605` socket subscribed.
   Safe for orders too: a rate-limited request was rejected, not processed.
 - `5xx` on a **read** (GET: quotes, history, orderbook, positions…) → retry a few times with
   backoff + jitter.
-- `5xx`, timeout or dropped connection on a **write** (place / modify / cancel order) →
-  **never auto-retry.** The exchange may already have accepted it; a resend can create a
-  duplicate live order. Treat the outcome as UNKNOWN: check the orderbook for the order's
-  `orderTag` (`fc.find_orders_by_tag(tag)`), then let the user decide. `fyers_client.py`
-  raises `FyersOrderUnknown` for this. Code `201` (no ack) is also unknown — same check.
+- `5xx`, timeout, dropped connection or garbled response on a **write** (place / modify /
+  cancel order, kill switch) → **never auto-retry.** The exchange may already have accepted
+  it; a resend can create a duplicate live order. Treat the outcome as UNKNOWN: check once
+  (orderbook by `orderTag` / order id, or kill-switch status), show the user the result, and
+  let them decide. Code `201` (no ack) is also unknown — same check. `fyers_client.py` does
+  this for you and raises `FyersOrderUnknown` if the check can't settle it
+  (`references/orders.md` → Unclear outcome).
+- Write that **never reached FYERS** (DNS failure, connection refused) → safe to retry;
+  `fyers_client.py` raises `FyersNotSent`.
 - `-50` / `-300` / `-99` → **do not retry**; the request is wrong — fix and report.

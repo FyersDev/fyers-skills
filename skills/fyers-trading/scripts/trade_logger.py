@@ -52,6 +52,7 @@ def log_order(
     result: "dict | str",
     dry_run: bool,
     meta: "dict | None" = None,
+    outcome: "str | None" = None,
 ) -> None:
     """Record one order attempt (real or dry-run) to the JSONL log.
 
@@ -66,20 +67,20 @@ def log_order(
     meta:
         Optional dict for strategy context (e.g. ``{"strategy": "sma_cross",
         "signal": "BUY"}``).  Stored as-is.
+    outcome:
+        Set by fyers_client: submitted | rejected | error | not_sent | unknown |
+        confirmed_after_check | rejected_after_check | dry_run. Derived from
+        `result` only when not given.
     """
-    # FyersOrderUnknown (matched by name — importing fyers_client here is circular):
-    # the order MAY be live, so never log it as a plain "error".
-    unknown = type(result).__name__ == "FyersOrderUnknown"
     if isinstance(result, Exception):
         result_val: "dict | str" = str(result)
     else:
         result_val = result
 
-    # Derive outcome from the result
-    if dry_run:
+    if outcome:
+        pass
+    elif dry_run:
         outcome = "dry_run"
-    elif unknown or (isinstance(result_val, dict) and result_val.get("status_unknown")):
-        outcome = "unknown"
     elif isinstance(result_val, str):
         outcome = "error"
     elif isinstance(result_val, dict) and result_val.get("s") == "ok":
@@ -155,15 +156,20 @@ def summary() -> dict:
     live_orders         — orders with dry_run == False
     submitted_orders    — orders with outcome == "submitted"
     error_orders        — orders with outcome == "error"
+    <outcome>_orders    — rejected, not_sent, unknown (MAY be live — check!),
+                          confirmed_after_check, rejected_after_check
+    unknown_events      — cancel / kill-switch attempts whose outcome is unknown
     unique_symbols      — set of distinct symbols that appear in order payloads
     """
+    outcomes = ("submitted", "error", "rejected", "not_sent", "unknown",
+                "confirmed_after_check", "rejected_after_check")
     stats: dict = {
         "total_entries": 0,
         "total_orders": 0,
         "dry_run_orders": 0,
         "live_orders": 0,
-        "submitted_orders": 0,
-        "error_orders": 0,
+        **{f"{o}_orders": 0 for o in outcomes},
+        "unknown_events": 0,
         "unique_symbols": [],
     }
     if not LOG_PATH.exists():
@@ -182,6 +188,8 @@ def summary() -> dict:
                 except json.JSONDecodeError:
                     continue
                 if rec.get("event_type") != "order":
+                    if (rec.get("data") or {}).get("outcome") == "unknown":
+                        stats["unknown_events"] += 1
                     continue
                 stats["total_orders"] += 1
                 outcome = rec.get("outcome", "")
@@ -189,10 +197,8 @@ def summary() -> dict:
                     stats["dry_run_orders"] += 1
                 if not rec.get("dry_run"):
                     stats["live_orders"] += 1
-                if outcome == "submitted":
-                    stats["submitted_orders"] += 1
-                elif outcome == "error":
-                    stats["error_orders"] += 1
+                if outcome in outcomes:
+                    stats[f"{outcome}_orders"] += 1
                 sym = rec.get("order", {}).get("symbol")
                 if sym:
                     symbols.add(sym)

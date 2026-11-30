@@ -28,7 +28,7 @@ Available Balance.
 ### Transaction info
 | What | Method | Path | Notes |
 |---|---|---|---|
-| Orderbook | GET | `/api/v3/orders` | `?id=<orderId>` or `?order_tag=1:Tag` |
+| Orderbook | GET | `/api/v3/orders` | `?id=<orderId>` or `?order_tag=1:Tag`. Response tags are prefixed: `"orderTag": "1:Tag"` |
 | Tradebook | GET | `/api/v3/tradebook` | |
 | Positions | GET | `/api/v3/positions` | |
 

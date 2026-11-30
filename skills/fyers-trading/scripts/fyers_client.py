@@ -23,8 +23,10 @@ CLI smoke test (read-only):
 """
 from __future__ import annotations
 
+import http.client
 import json
 import secrets
+import socket
 import sys
 import time
 import urllib.error
@@ -43,33 +45,76 @@ class FyersAuthError(RuntimeError):
     """Raised when the token is missing/expired — caller should re-login."""
 
 
-class FyersOrderUnknown(RuntimeError):
-    """A write (place/cancel) hit a 5xx or network error: it MAY have gone through.
+ORDER_STATUS = {1: "cancelled", 2: "filled", 4: "in transit", 5: "rejected", 6: "pending",
+                7: "expired"}
+_KIND_TITLE = {"place": "Order", "cancel": "Cancel", "killswitch": "Kill switch"}
 
-    Never resubmit blindly — check the orderbook (find_orders_by_tag) first.
-    """
-    def __init__(self, payload: dict | None, http_code: int | None, server_said: str = ""):
+
+class FyersNotSent(RuntimeError):
+    """A write never reached FYERS (DNS failure / connection refused). Safe to retry."""
+
+
+class _Ambiguous(Exception):
+    """Internal: a write may or may not have been executed. _write() turns this into
+    a checked result or a FyersOrderUnknown — callers never see it."""
+    def __init__(self, http_code: int | None, server_said: str = "", reason: str = ""):
+        super().__init__(reason or f"HTTP {http_code}")
+        self.http_code, self.server_said = http_code, server_said
+        self.cause = f"HTTP {http_code}" if http_code else reason
+
+
+class FyersOrderUnknown(RuntimeError):
+    """A write (place / cancel / kill switch) MAY have been executed; one automatic
+    read-only check could not settle it. Never resend blindly."""
+    def __init__(self, kind: str, payload: dict | None, http_code: int | None = None,
+                 server_said: str = "", check_result: str = "", cause: str = ""):
         p = payload or {}
-        self.payload = payload
-        self.http_code = http_code
+        self.kind, self.payload, self.http_code = kind, payload, http_code
         self.order_tag = p.get("orderTag")
-        cause = f"HTTP {http_code}" if http_code else "no response: timeout or dropped connection"
-        if "symbol" in p:  # place
+        self.check_result = check_result
+        cause = cause or (f"HTTP {http_code}" if http_code else "no response")
+        if kind == "place":
             side = {1: "BUY", -1: "SELL"}.get(p.get("side"), "order")
-            what = f"{side} {p.get('qty')} {p['symbol']} may have been placed."
-            check = (f"Check the order book for tag {self.order_tag}: "
-                     f"fc.find_orders_by_tag('{self.order_tag}')" if self.order_tag
-                     else "Check the order book: fc.orderbook()")
-            msg = f"Order status UNKNOWN ({cause}): {what}\nDo not resend. {check}"
-        elif "id" in p:  # cancel
-            msg = (f"Cancel status UNKNOWN ({cause}): order {p['id']} may already be cancelled.\n"
-                   f"Do not resend. Check its status: fc.orderbook() (id {p['id']})")
+            what = f"{side} {p.get('qty')} {p.get('symbol')} may have been placed."
+            recheck = (f"fc.find_orders_by_tag('{self.order_tag}')" if self.order_tag
+                       else "fc.orderbook()")
+        elif kind == "cancel":
+            what = f"order {p.get('id')} may already be cancelled."
+            recheck = f"fc.find_order('{p.get('id')}')"
         else:
-            msg = (f"Request status UNKNOWN ({cause}): it may have gone through.\n"
-                   f"Do not resend. Check the order book: fc.orderbook()")
+            what = "trading may already be blocked for today."
+            recheck = "fc.killswitch_status()"
+        lines = [f"{_KIND_TITLE.get(kind, 'Request')} status UNKNOWN ({cause}): {what}"]
+        if check_result:
+            lines.append(f"Checked once: {check_result}.")
+        lines.append(f"Do not resend. Re-check: {recheck}")
         if server_said.strip():
-            msg += f"\nServer said: {server_said.strip()}"
-        super().__init__(msg)
+            lines.append(f"Server said: {server_said.strip()}")
+        super().__init__("\n".join(lines))
+
+
+def _tl():
+    """trade_logger, imported lazily (works as package or as script)."""
+    try:
+        from . import trade_logger
+    except ImportError:
+        import trade_logger
+    return trade_logger
+
+
+def _b36(n: int) -> str:
+    digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+    s = ""
+    while n:
+        n, r = divmod(n, 36)
+        s = digits[r] + s
+    return s or "0"
+
+
+def unique_order_tag(prefix: str = "") -> str:
+    """FYERS orderTag: alphanumeric, <=30 chars. User prefix (<=14) + 16-char unique suffix."""
+    p = "".join(ch for ch in prefix if ch.isalnum())[:14] or "ai"
+    return f"{p}{_b36(int(time.time() * 1000))}{secrets.token_hex(4)}"
 
 
 class FyersClient:
@@ -85,8 +130,10 @@ class FyersClient:
 
     # --- core request with auth + 429 backoff ---------------------------------
     # 429 is retried for every method (request was rejected, not processed).
-    # 5xx is retried for GET only: on a write, the server may already have acted,
-    # so a resend can duplicate a live order. Writes raise FyersOrderUnknown instead.
+    # 5xx is retried for GET only. For writes (POST/PATCH/DELETE) every failure is
+    # classified instead of retried: never reached FYERS -> FyersNotSent; anything
+    # that may have been executed (5xx, timeout, dropped connection, garbled body)
+    # -> _Ambiguous, which _write() settles with one read-only check.
     def _request(self, method: str, url: str, payload: dict | None = None) -> dict:
         headers = {
             "Authorization": f"{self.app_id}:{self.access_token}",
@@ -123,12 +170,19 @@ class FyersClient:
                     continue
                 body = e.read().decode(errors="ignore")
                 if is_5xx and method != "GET":
-                    raise FyersOrderUnknown(payload, e.code, body) from e
+                    raise _Ambiguous(e.code, body) from e
                 raise RuntimeError(f"HTTP {e.code} on {method} {url}: {body}") from e
-            except (urllib.error.URLError, TimeoutError) as e:
+            except (OSError, http.client.HTTPException, ValueError) as e:
+                # OSError covers URLError, TimeoutError, socket.timeout, ConnectionReset,
+                # RemoteDisconnected; HTTPException covers IncompleteRead; ValueError a bad body.
                 if method == "GET":
                     raise
-                raise FyersOrderUnknown(payload, None) from e
+                reason = getattr(e, "reason", e)
+                if isinstance(reason, (socket.gaierror, ConnectionRefusedError)):
+                    raise FyersNotSent(
+                        f"Not sent: could not reach FYERS ({reason}). Nothing was executed; "
+                        f"safe to retry.") from e
+                raise _Ambiguous(None, reason=f"no response: {type(e).__name__}") from e
 
     def _get(self, url: str) -> dict:
         return self._request("GET", url)
@@ -153,14 +207,17 @@ class FyersClient:
         return self._get(f"{API_BASE}/tradebook")
 
     def find_orders_by_tag(self, tag: str) -> list[dict]:
-        """Orders today carrying `orderTag == tag`. Use after FyersOrderUnknown.
-
-        Empty does NOT prove the order was never placed (it may be in transit) —
-        re-check shortly or ask the user before resubmitting.
+        """Today's orders whose tag is `tag`. FYERS returns tags prefixed (`"1:<tag>"`),
+        so the prefix is ignored. Empty does NOT prove the order was never placed (it
+        may be in transit) — re-check shortly or ask the user before resubmitting.
         """
-        # ponytail: client-side filter on the full orderbook; switch to the
-        # server-side `?order_tag=` filter once its `1:` prefix format is confirmed.
-        return [o for o in self.orderbook().get("orderBook", []) if o.get("orderTag") == tag]
+        return [o for o in self.orderbook().get("orderBook", [])
+                if str(o.get("orderTag", "")).split(":", 1)[-1] == tag]
+
+    def find_order(self, order_id: str) -> dict | None:
+        """Today's order with this id, or None."""
+        return next((o for o in self.orderbook().get("orderBook", [])
+                     if str(o.get("id")) == str(order_id)), None)
 
     # --- market data ----------------------------------------------------------
     def quotes(self, symbols: list[str]) -> dict:
@@ -204,7 +261,12 @@ class FyersClient:
         symbol master BEFORE the order is built/sent, catching typos and stale
         expiries that would otherwise fail live with code -300. This runs for
         dry-run too, so a dry-run faithfully proves the symbol is real.
+
+        Works on a copy of `order` (the caller's dict is never changed). Every order
+        gets a unique `orderTag` (a user tag becomes its prefix), returned as
+        result["orderTag"], so an unclear outcome can be matched in the orderbook.
         """
+        order = dict(order)
         required = {"symbol", "qty", "type", "side", "productType"}
         missing = required - order.keys()
         if missing:
@@ -231,46 +293,135 @@ class FyersClient:
         order.setdefault("disclosedQty", 0)
         order.setdefault("validity", "DAY")
         order.setdefault("offlineOrder", False)
-        # Unique tag so an ambiguous outcome can be matched exactly in the orderbook.
-        # FYERS: alphanumeric, 1-30 chars, not allowed on BO/CO.
-        if not order.get("orderTag") and order["productType"] not in ("BO", "CO"):
-            order["orderTag"] = f"ai{int(time.time() * 1000)}{secrets.token_hex(4)}"
+        # FYERS: tags not allowed on BO/CO.
+        if order["productType"] not in ("BO", "CO"):
+            order["orderTag"] = unique_order_tag(str(order.get("orderTag") or ""))
+        tag = order.get("orderTag")
 
         if dry_run:
             print("[DRY-RUN] would POST /orders/sync with:")
             print(json.dumps(order, indent=2))
             result = {"s": "dry_run", "code": 0, "message": "dry-run; nothing sent",
-                      "order": order}
-            try:
-                from .trade_logger import log_order  # lazy import — no hard dep
-            except ImportError:
-                from trade_logger import log_order
-            log_order(order, result, dry_run=True)
+                      "order": order, "orderTag": tag}
+            _tl().log_order(order, result, dry_run=True, outcome="dry_run")
             return result
 
-        try:
-            result = self._request("POST", f"{API_BASE}/orders/sync", order)
-        except Exception as exc:
-            try:
-                from .trade_logger import log_order
-            except ImportError:
-                from trade_logger import log_order
-            log_order(order, exc, dry_run=False)
-            raise
-        if result.get("code") == 201:  # request made, no ack — status unconfirmed
-            result["status_unknown"] = True
-        try:
-            from .trade_logger import log_order
-        except ImportError:
-            from trade_logger import log_order
-        log_order(order, result, dry_run=False)
+        result = self._write(
+            "place", "POST", f"{API_BASE}/orders/sync", order,
+            verify=lambda: self._verify_place(tag),
+            log=lambda outcome, res: _tl().log_order(order, res, dry_run=False, outcome=outcome))
+        if isinstance(result, dict) and tag:
+            result.setdefault("orderTag", tag)
         return result
 
     def cancel_order(self, order_id: str, dry_run: bool = True) -> dict:
         if dry_run:
             print(f"[DRY-RUN] would DELETE /orders/sync id={order_id}")
             return {"s": "dry_run", "code": 0, "message": "dry-run; nothing sent"}
-        return self._request("DELETE", f"{API_BASE}/orders/sync", {"id": order_id})
+        payload = {"id": order_id}
+        return self._write("cancel", "DELETE", f"{API_BASE}/orders/sync", payload,
+                           verify=lambda: self._verify_cancel(order_id),
+                           log=self._event_log("cancel", payload))
+
+    # --- the ONE write path: classify, check once, log, tell the user ---------
+    def _write(self, kind: str, method: str, url: str, payload: dict, verify, log,
+               verify_on_reject: bool = False) -> dict:
+        """Send a write once and settle its outcome. Never resends.
+
+        - Not sent (DNS / refused)       -> log "not_sent", raise FyersNotSent (safe to retry).
+        - Accepted (s == "ok")           -> log "submitted", return.
+        - Rejected (4xx / s == "error")  -> log "rejected"/"error", return / raise as is.
+        - UNCLEAR (5xx, timeout, dropped connection, garbled body, code 201)
+                                         -> ONE read-only check via verify():
+              settled  -> print a NOTE, log "confirmed_after_check"/"rejected_after_check", return
+              unsettled-> log "unknown", raise FyersOrderUnknown (message has the check result).
+        verify() returns (verdict, data, text): verdict "confirmed" | "rejected" | None.
+        """
+        rejection = None  # set when verify_on_reject: a rejection that may mean "already done"
+        try:
+            result = self._request(method, url, payload)
+        except FyersNotSent as e:
+            log("not_sent", e)
+            raise
+        except _Ambiguous as e:
+            amb = e
+        except FyersAuthError as e:
+            log("error", e)
+            raise
+        except Exception as e:  # 4xx etc.: a definite rejection
+            if not verify_on_reject:
+                log("error", e)
+                raise
+            amb, rejection = _Ambiguous(None, reason=f"rejected: {e}"), e
+        else:
+            if result.get("code") == 201:  # request made, no acknowledgement
+                amb = _Ambiguous(None, reason="no acknowledgement (code 201)")
+            elif result.get("s") == "ok":
+                log("submitted", result)
+                return result
+            elif not verify_on_reject:
+                log("rejected", result)
+                return result
+            else:
+                amb, rejection = _Ambiguous(None, reason=f"rejected: {result.get('message')}"), result
+
+        try:
+            verdict, data, text = verify()
+        except Exception as e:  # a failing check must never hide the original problem
+            verdict, data, text = None, None, f"could not check ({type(e).__name__}: {e})"
+
+        if verdict in ("confirmed", "rejected"):
+            out = {"s": "ok" if verdict == "confirmed" else "error",
+                   "code": 200 if verdict == "confirmed" else -99,
+                   "message": f"{_KIND_TITLE[kind]} {verdict.upper()} after an unclear "
+                              f"response ({amb.cause}): {text}",
+                   "verified": True, "data": data}
+            print(f"NOTE: {out['message']}", file=sys.stderr)
+            log(f"{verdict}_after_check", out)
+            return out
+        if rejection is not None:  # verify_on_reject, and the check shows it wasn't done
+            if isinstance(rejection, dict):
+                log("rejected", rejection)
+                return rejection
+            log("error", rejection)
+            raise rejection
+        exc = FyersOrderUnknown(kind, payload, amb.http_code, amb.server_said, text, amb.cause)
+        log("unknown", exc)
+        raise exc from amb
+
+    def _event_log(self, event: str, payload: dict):
+        return lambda outcome, res: _tl().log_event(
+            event, {"payload": payload, "outcome": outcome, "result": res})
+
+    def _verify_place(self, tag: str | None):
+        if not tag:
+            return None, None, "this order type has no tag, so it can't be matched — check fc.orderbook()"
+        found = self.find_orders_by_tag(tag)
+        if not found:
+            return None, None, f"no order with tag {tag} in the order book yet (it may still be in transit)"
+        o = found[0]
+        st = ORDER_STATUS.get(o.get("status"), f"status {o.get('status')}")
+        if o.get("status") == 5:
+            return "rejected", o, f"order {o.get('id')} was REJECTED: {o.get('message') or 'no reason given'}"
+        return "confirmed", o, f"order {o.get('id')} is in the order book ({st})"
+
+    def _verify_cancel(self, order_id: str):
+        o = self.find_order(order_id)
+        if o is None:
+            return None, None, f"order {order_id} is not in today's order book"
+        st = o.get("status")
+        if st == 1:
+            return "confirmed", o, f"order {order_id} is cancelled"
+        if st in (2, 5, 7):
+            return "rejected", o, (f"order {order_id} is {ORDER_STATUS[st].upper()} — "
+                                   f"there was nothing left to cancel")
+        return None, o, f"order {order_id} is still OPEN ({ORDER_STATUS.get(st, st)})"
+
+    def _verify_killswitch(self):
+        s = self.killswitch_status()
+        if s.get("killswitch") is True:
+            return "confirmed", s, "the kill switch is active"
+        return None, s, "the kill switch is NOT active"
 
     # --- kill switch (SAFE: dry-run by default) -------------------------------
     def killswitch_status(self) -> dict:
@@ -289,25 +440,10 @@ class FyersClient:
             print("[DRY-RUN] would POST /killswitch/activate (blocks trading until next trading day)")
             return {"s": "dry_run", "code": 0, "message": "dry-run; nothing sent",
                     "status": self.killswitch_status()}
-        try:
-            from .trade_logger import log_event
-        except ImportError:
-            from trade_logger import log_event
-        try:
-            result = self._request("POST", f"{API_BASE}/killswitch/activate", {})
-            err = None
-        except Exception as exc:
-            result, err = None, exc
-        if not result or result.get("s") != "ok":
-            status = self.killswitch_status()
-            if status.get("killswitch") is True:
-                result = {"s": "ok", "code": 200, "message": "Kill switch is active "
-                          "(confirmed via status)", "status": status}
-                err = None
-        log_event("killswitch_activate", {"result": result, "error": str(err) if err else None})
-        if err:
-            raise err
-        return result
+        return self._write("killswitch", "POST", f"{API_BASE}/killswitch/activate", {},
+                           verify=self._verify_killswitch,
+                           log=self._event_log("killswitch_activate", {}),
+                           verify_on_reject=True)  # "already active" (e.g. 1500) = done
 
 
 def _cli() -> int:

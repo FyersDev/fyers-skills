@@ -46,18 +46,38 @@ Field rules:
 - `isSliceOrder: true` auto-slices large F&O orders (NSE CM/NFO/BFO only, ≤10 slices).
 
 Response: `{"s":"ok","code":1101,"message":"Order submitted... Ref. No.XXX","id":"XXX"}`.
-Code `201` = request made but no ack → poll the orderbook to confirm.
+Code `201` = request made but no ack → the client treats it as an unclear outcome (below).
 
-### Unknown outcome — never resend blindly
-A 5xx or timeout on placement does **not** mean the order failed; it may be live. The
-client never retries it. `place_order()` auto-sets a unique `orderTag` (except BO/CO), so:
+### Unclear outcome — never resend blindly
+Every write (`place_order`, `cancel_order`, `activate_killswitch`) goes through one path that
+**never resends**:
+
+| What happened | Client does | Logged `outcome` |
+|---|---|---|
+| Accepted (`s: ok`) | returns the response | `submitted` |
+| Rejected (4xx / `s: error`) | returns / raises it unchanged | `rejected` / `error` |
+| Never reached FYERS (DNS failure, connection refused) | raises `FyersNotSent` — safe to retry | `not_sent` |
+| **Unclear**: 5xx, timeout, dropped connection, garbled body, code `201` | **one read-only check** (order book by tag / by id, or kill-switch status), then: | |
+| → check settles it | prints `NOTE: …` to stderr, returns `{"verified": true, ...}` | `confirmed_after_check` / `rejected_after_check` |
+| → still unclear | raises `FyersOrderUnknown`; the message says what may have happened, the check result, and what to re-check | `unknown` |
+
+**Order tags:** `place_order()` works on a copy of your dict and always sends a unique
+`orderTag` (your tag, if any, becomes the prefix: `mybot` → `mybot<16 chars>`; ≤30 alphanumeric;
+none on BO/CO). The tag sent is returned as `result["orderTag"]` and `e.order_tag`. The
+orderbook returns tags **prefixed**, e.g. `"orderTag": "1:mybot…"` — `find_orders_by_tag()`
+ignores the prefix.
 ```python
 try:
-    fc.place_order(order, dry_run=False)
+    r = fc.place_order(order, dry_run=False)          # r["orderTag"] = tag actually sent
 except FyersOrderUnknown as e:
-    found = fc.find_orders_by_tag(e.order_tag)  # [] may still mean "in transit"
-    # show `found` to the user; resubmit only on their explicit go-ahead
+    print(e)                                           # show the user the full message
+    found = fc.find_orders_by_tag(e.order_tag)         # [] may still mean "in transit"
+    # resubmit only on the user's explicit go-ahead
+except FyersNotSent as e:
+    print(e)                                           # nothing reached FYERS; safe to retry
 ```
+Audit: `python scripts/trade_logger.py summary` counts `unknown_orders` (may be live — check)
+and `unknown_events` (cancel / kill switch).
 
 ### Modify — PATCH `/api/v3/orders/sync`
 Body: `{"id":"<orderId>", "type":1, "limitPrice":..., "stopPrice":..., "qty":..., "disclosedQty":...}`.
@@ -132,4 +152,5 @@ fc.activate_killswitch(dry_run=False)       # LIVE — only after explicit user 
 # SDK (fyers-apiv3 >= 3.3.0): fyers.get_killswitch_status(), fyers.activate_killswitch()
 ```
 `activate_killswitch(dry_run=False)` settles an unclear result (error, lost response, "already
-active") by re-reading the status, and logs every attempt to `~/.fyers/trades.jsonl`.
+active") by re-reading the status once — never by resending — and logs every attempt to
+`~/.fyers/trades.jsonl`, even when the status check itself fails.
