@@ -65,9 +65,10 @@ Every write (`place_order`, `cancel_order`, `activate_killswitch`) goes through 
 unchanged.** An untagged order gets a generated unique tag (`ai` + 16 chars; none on BO/CO).
 The tag sent is returned as `result["orderTag"]` and `e.order_tag`. The orderbook returns
 tags **prefixed**, e.g. `"orderTag": "1:mybot"` — `find_orders_by_tag()` ignores the prefix.
-If you reuse one tag for many orders, the automatic check only accepts a match with the same
-symbol/side/qty placed around this request; if several match, it reports them and leaves the
-outcome UNKNOWN rather than guess. For the most reliable check, use one tag per order.
+**Automatic confirmation only works for tags the client generates** (unique to that attempt).
+If you set your own `orderTag`, an unclear outcome always stays UNKNOWN — your tag may be shared
+with earlier orders, so a match can't be proven to be this one — and the orders carrying it
+are listed for you to check. Leave `orderTag` unset to get automatic confirmation.
 ```python
 try:
     r = fc.place_order(order, dry_run=False)          # r["orderTag"] = tag actually sent

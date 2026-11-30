@@ -23,7 +23,6 @@ CLI smoke test (read-only):
 """
 from __future__ import annotations
 
-import datetime as dt
 import http.client
 import json
 import secrets
@@ -117,19 +116,6 @@ def unique_order_tag() -> str:
     return f"ai{_b36(int(time.time() * 1000))}{secrets.token_hex(4)}"
 
 
-_IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
-
-
-def _placed_since(o: dict, since: float) -> bool:
-    """True if the orderbook entry's orderDateTime (IST, "09-Mar-2023 09:34:38") is at or
-    after `since` (epoch secs). Missing / unparseable time -> True (don't drop a candidate)."""
-    try:
-        t = dt.datetime.strptime(o["orderDateTime"], "%d-%b-%Y %H:%M:%S").replace(tzinfo=_IST)
-    except (KeyError, TypeError, ValueError):
-        return True
-    return t.timestamp() >= since
-
-
 class FyersClient:
     def __init__(self, token: dict | None = None, max_retries: int = 3):
         tok = token or load_token()
@@ -181,7 +167,10 @@ class FyersClient:
                     time.sleep(2 ** attempt)
                     attempt += 1
                     continue
-                body = e.read().decode(errors="ignore")
+                try:
+                    body = e.read().decode(errors="ignore")
+                except Exception:  # body lost mid-read; the status code alone decides
+                    body = ""
                 if is_5xx and method != "GET":
                     raise _Ambiguous(e.code, body) from e
                 raise RuntimeError(f"HTTP {e.code} on {method} {url}: {body}") from e
@@ -277,8 +266,9 @@ class FyersClient:
 
         Works on a copy of `order` (the caller's dict is never changed). A supplied
         `orderTag` is sent unchanged; an untagged order gets a generated unique tag.
-        The tag sent is returned as result["orderTag"], so an unclear outcome can be
-        matched in the orderbook (by tag + symbol/side/qty + time for reused tags).
+        The tag sent is returned as result["orderTag"]. An unclear outcome is settled
+        automatically only for a generated tag (unique to this attempt); with your own
+        tag it stays UNKNOWN and the matching orders are listed for you to check.
         """
         order = dict(order)
         required = {"symbol", "qty", "type", "side", "productType"}
@@ -309,7 +299,8 @@ class FyersClient:
         order.setdefault("offlineOrder", False)
         # A supplied orderTag is sent exactly as given. Only an untagged order gets a
         # generated unique tag (FYERS: tags not allowed on BO/CO).
-        if not order.get("orderTag") and order["productType"] not in ("BO", "CO"):
+        tag_is_ours = not order.get("orderTag") and order["productType"] not in ("BO", "CO")
+        if tag_is_ours:
             order["orderTag"] = unique_order_tag()
         tag = order.get("orderTag")
 
@@ -321,10 +312,9 @@ class FyersClient:
             _tl().log_order(order, result, dry_run=True, outcome="dry_run")
             return result
 
-        sent_at = time.time()
         result = self._write(
             "place", "POST", f"{API_BASE}/orders/sync", order,
-            verify=lambda: self._verify_place(order, sent_at),
+            verify=lambda: self._verify_place(tag, tag_is_ours),
             log=lambda outcome, res: _tl().log_order(order, res, dry_run=False, outcome=outcome))
         if isinstance(result, dict) and tag:
             result.setdefault("orderTag", tag)
@@ -395,6 +385,8 @@ class FyersClient:
                    "message": f"{_KIND_TITLE[kind]} {verdict.upper()} after an unclear "
                               f"response ({amb.cause}): {text}",
                    "verified": True, "data": data}
+            if isinstance(data, dict) and data.get("id") is not None:
+                out["id"] = data["id"]  # same shape as a normal success
             print(f"NOTE: {out['message']}", file=sys.stderr)
             log(f"{verdict}_after_check", out)
             return out
@@ -412,21 +404,20 @@ class FyersClient:
         return lambda outcome, res: _tl().log_event(
             event, {"payload": payload, "outcome": outcome, "result": res})
 
-    def _verify_place(self, order: dict, sent_at: float):
-        tag = order.get("orderTag")
+    def _verify_place(self, tag: str | None, tag_is_ours: bool):
+        """Settle only when the match provably belongs to THIS attempt: a tag this call
+        generated is unique to it. A caller's own tag may be shared with earlier orders
+        (an old rejection could be mistaken for this one), so it is listed, never settled."""
         if not tag:
             return None, None, "this order type has no tag, so it can't be matched — check fc.orderbook()"
-        # A caller's tag may be reused across orders: keep only same symbol/side/qty
-        # placed around or after this request (2 min allowance for clock drift).
-        found = [o for o in self.find_orders_by_tag(tag)
-                 if o.get("symbol") == order["symbol"] and o.get("side") == order["side"]
-                 and o.get("qty") == order["qty"] and _placed_since(o, sent_at - 120)]
+        found = self.find_orders_by_tag(tag)
+        if not tag_is_ours:
+            listed = ", ".join(f"{o.get('id')} ({ORDER_STATUS.get(o.get('status'), o.get('status'))})"
+                               for o in found) or "none yet"
+            return None, found or None, (f"tag {tag} is your own and may be reused, so this attempt "
+                                         f"can't be proven — orders with it today: {listed}")
         if not found:
             return None, None, f"no order with tag {tag} in the order book yet (it may still be in transit)"
-        if len(found) > 1:
-            ids = ", ".join(str(o.get("id")) for o in found)
-            return None, found, (f"{len(found)} recent orders match tag {tag} ({ids}) — "
-                                 f"can't tell which one is this request")
         o = found[0]
         st = ORDER_STATUS.get(o.get("status"), f"status {o.get('status')}")
         if o.get("status") == 5:

@@ -1,0 +1,391 @@
+#!/usr/bin/env python3
+"""Mock-only regression tests for fyers_client's write path (orders, cancels, kill switch).
+
+Guards the duplicate-order fix: an unclear write is sent ONCE, settled by one read-only
+check only when the match provably belongs to this attempt, always logged, and reported
+to the user. No network, no credentials, never a live order.
+
+Run from the repo root:  python3 -m unittest discover -s tests -v
+"""
+import contextlib
+import http.client
+import io
+import json
+import socket
+import sys
+import tempfile
+import unittest
+import urllib.error
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills" / "fyers-trading" / "scripts"))
+import fyers_client  # noqa: E402
+import trade_logger  # noqa: E402
+
+ORDER = {"symbol": "NSE:SBIN-EQ", "qty": 1, "type": 2, "side": 1, "productType": "INTRADAY"}
+OK = {"s": "ok", "code": 1101, "id": "26113000001"}
+KS_OFF = {"s": "ok", "code": 200, "killswitch": False, "openPositions": 2, "pendingOrders": 1,
+          "message": "Kill Switch is not activated."}
+KS_ON = {**KS_OFF, "killswitch": True, "message": "Kill Switch is activated."}
+
+
+# --- helpers ---------------------------------------------------------------
+def _ok(body):
+    raw = body if isinstance(body, bytes) else json.dumps(body).encode()
+    r = io.BytesIO(raw)
+    r.__enter__ = lambda *a: r
+    r.__exit__ = lambda *a: None
+    return r
+
+
+def _http(code, headers=None, body=b"err"):
+    return urllib.error.HTTPError("u", code, "x", headers or {}, io.BytesIO(body))
+
+
+class _UnreadableHTTPError(urllib.error.HTTPError):
+    """An HTTP error whose body read fails mid-way (connection dropped)."""
+    def __init__(self, code, read_exc):
+        super().__init__("u", code, "x", {}, io.BytesIO(b""))
+        self._read_exc = read_exc
+
+    def read(self, *a):
+        raise self._read_exc
+
+
+def book(*orders):
+    return {"s": "ok", "code": 200, "orderBook": list(orders)}
+
+
+def entry(tag, **kw):
+    """Orderbook row as FYERS returns it: tag prefixed with '1:'."""
+    return {"symbol": ORDER["symbol"], "side": ORDER["side"], "qty": ORDER["qty"],
+            "orderTag": "1:" + tag, **kw}
+
+
+class Fake:
+    """urlopen stand-in: writes (POST/PATCH/DELETE) play `write`, GETs play `get`.
+    A callable step gets the request (to read the generated tag). Records calls."""
+    def __init__(self, write=(), get=()):
+        self.write, self.get, self.calls = list(write), list(get), []
+
+    def __call__(self, req, timeout=None):
+        self.calls.append(req)
+        step = (self.get if req.get_method() == "GET" else self.write).pop(0)
+        if callable(step) and not isinstance(step, BaseException):
+            step = step(req)
+        if isinstance(step, BaseException):
+            raise step
+        return _ok(step)
+
+    def n(self, method):
+        return sum(1 for r in self.calls if r.get_method() == method)
+
+    def sent(self):
+        return json.loads(next(r for r in self.calls if r.get_method() != "GET").data)
+
+
+class _Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.log = Path(self.tmp.name) / "trades.jsonl"
+        for p in (mock.patch.object(fyers_client.time, "sleep", lambda s: None),
+                  mock.patch.object(trade_logger, "LOG_PATH", self.log)):
+            p.start()
+            self.addCleanup(p.stop)
+        self.addCleanup(self.tmp.cleanup)
+        self.fc = fyers_client.FyersClient(token={"app_id": "T-100", "access_token": "x"})
+        self.err = io.StringIO()
+
+    def call(self, fake, fn):
+        with mock.patch.object(fyers_client.urllib.request, "urlopen", fake), \
+                contextlib.redirect_stderr(self.err), contextlib.redirect_stdout(io.StringIO()):
+            return fn()
+
+    def place(self, fake, order=None):
+        return self.call(fake, lambda: self.fc.place_order(
+            dict(order or ORDER), dry_run=False, validate_symbol=False))
+
+    def last_log(self):
+        return json.loads(self.log.read_text().splitlines()[-1])
+
+    def remember_tag_then(self, step):
+        """Write step that records the generated orderTag, then plays `step`."""
+        def f(req):
+            self.tag = json.loads(req.data)["orderTag"]
+            return step
+        return f
+
+
+# --- placing orders --------------------------------------------------------
+class PlaceOrderTests(_Base):
+    def test_ambiguous_failures_never_resend(self):
+        cases = {
+            "502": _http(502),
+            "timeout": urllib.error.URLError(TimeoutError("timed out")),
+            "reset": ConnectionResetError("reset by peer"),
+            "remote_disconnected": http.client.RemoteDisconnected("closed"),
+            "incomplete_read": http.client.IncompleteRead(b"par"),
+            "garbled_body": b"<html>gateway</html>",
+            "5xx_body_unreadable_incomplete": _UnreadableHTTPError(502, http.client.IncompleteRead(b"")),
+            "5xx_body_unreadable_reset": _UnreadableHTTPError(504, ConnectionResetError("reset")),
+        }
+        for name, step in cases.items():
+            with self.subTest(name):
+                fake = Fake(write=[step, OK], get=[book()])
+                with self.assertRaises(fyers_client.FyersOrderUnknown) as cm:
+                    self.place(fake)
+                self.assertEqual((fake.n("POST"), fake.n("GET")), (1, 1))
+                msg = str(cm.exception)
+                self.assertIn("Order status UNKNOWN", msg)
+                self.assertIn("Checked once: no order with tag", msg)
+                self.assertIn("Do not resend", msg)
+                self.assertEqual(self.last_log()["outcome"], "unknown")
+
+    def test_unexpected_json_is_ambiguous(self):
+        for body in (b"null", b"[]", {"weird": 1}, {"s": "maybe"}):
+            with self.subTest(body=body):
+                fake = Fake(write=[body], get=[book()])
+                with self.assertRaises(fyers_client.FyersOrderUnknown) as cm:
+                    self.place(fake)
+                self.assertIn("unexpected response", str(cm.exception))
+                self.assertEqual((fake.n("POST"), fake.n("GET")), (1, 1))
+                self.assertEqual(self.last_log()["outcome"], "unknown")
+
+    def test_201_is_checked_not_success(self):
+        fake = Fake(write=[{"s": "ok", "code": 201}], get=[book()])
+        with self.assertRaises(fyers_client.FyersOrderUnknown) as cm:
+            self.place(fake)
+        self.assertIn("no acknowledgement (code 201)", str(cm.exception))
+        self.assertEqual(fake.n("GET"), 1)
+
+    def test_unknown_message_text(self):
+        fake = Fake(write=[_http(502, body=b'{"s":"error"}')], get=[book()])
+        with self.assertRaises(fyers_client.FyersOrderUnknown) as cm:
+            self.place(fake)
+        e = cm.exception
+        self.assertEqual((e.kind, e.http_code), ("place", 502))
+        self.assertIn("(HTTP 502): BUY 1 NSE:SBIN-EQ may have been placed.", str(e))
+        self.assertIn(f"Re-check: fc.find_orders_by_tag('{e.order_tag}')", str(e))
+        self.assertIn('Server said: {"s":"error"}', str(e))
+
+    def test_generated_tag_found_pending_is_confirmed_with_top_level_id(self):
+        fake = Fake(write=[self.remember_tag_then(_http(504))],
+                    get=[lambda req: book(entry(self.tag, id="9", status=6))])
+        r = self.place(fake)
+        self.assertEqual((r["s"], r["verified"], r["id"], r["data"]["id"]), ("ok", True, "9", "9"))
+        self.assertEqual(r["orderTag"], self.tag)
+        self.assertIn("NOTE: Order CONFIRMED", self.err.getvalue())
+        self.assertEqual(self.last_log()["outcome"], "confirmed_after_check")
+        self.assertEqual(fake.n("POST"), 1)
+
+    def test_generated_tag_found_rejected_has_top_level_id(self):
+        fake = Fake(write=[self.remember_tag_then(_http(502))],
+                    get=[lambda req: book(entry(self.tag, id="9", status=5, message="RMS: margin"))])
+        r = self.place(fake)
+        self.assertEqual((r["s"], r["id"]), ("error", "9"))
+        self.assertIn("REJECTED: RMS: margin", r["message"])
+        self.assertEqual(self.last_log()["outcome"], "rejected_after_check")
+
+    def test_supplied_tag_earlier_rejection_stays_unknown(self):
+        # Earlier attempt with the same tag was rejected; THIS attempt is still in transit.
+        # Must NOT report "rejected" (that would invite a duplicate resubmission).
+        old = entry("mybot", id="1", status=5, message="RMS: margin")
+        fake = Fake(write=[_http(502)], get=[book(old)])
+        with self.assertRaises(fyers_client.FyersOrderUnknown) as cm:
+            self.place(fake, dict(ORDER, orderTag="mybot"))
+        msg = str(cm.exception)
+        self.assertIn("tag mybot is your own and may be reused", msg)
+        self.assertIn("1 (rejected)", msg)
+        self.assertNotIn("Order REJECTED", self.err.getvalue())
+        self.assertEqual(self.last_log()["outcome"], "unknown")
+
+    def test_supplied_tag_single_match_still_unknown(self):
+        fake = Fake(write=[_http(502)], get=[book(entry("mybot", id="5", status=6))])
+        with self.assertRaises(fyers_client.FyersOrderUnknown) as cm:
+            self.place(fake, dict(ORDER, orderTag="mybot"))
+        self.assertIn("orders with it today: 5 (pending)", str(cm.exception))
+
+    def test_supplied_tag_none_found(self):
+        fake = Fake(write=[_http(502)], get=[book()])
+        with self.assertRaises(fyers_client.FyersOrderUnknown) as cm:
+            self.place(fake, dict(ORDER, orderTag="mybot"))
+        self.assertIn("orders with it today: none yet", str(cm.exception))
+
+    def test_check_itself_fails(self):
+        fake = Fake(write=[_http(502)], get=[urllib.error.URLError("down")] * 4)
+        with self.assertRaises(fyers_client.FyersOrderUnknown) as cm:
+            self.place(fake)
+        self.assertIn("could not check", str(cm.exception))
+        self.assertEqual(self.last_log()["outcome"], "unknown")
+
+    def test_not_sent(self):
+        for reason in (socket.gaierror("dns"), ConnectionRefusedError("refused")):
+            with self.subTest(type(reason).__name__):
+                fake = Fake(write=[urllib.error.URLError(reason)])
+                with self.assertRaises(fyers_client.FyersNotSent) as cm:
+                    self.place(fake)
+                self.assertIn("safe to retry", str(cm.exception))
+                self.assertEqual(fake.n("GET"), 0)
+                self.assertEqual(self.last_log()["outcome"], "not_sent")
+
+    def test_success_and_rejection_unchanged(self):
+        r = self.place(Fake(write=[OK]))
+        self.assertEqual(r["id"], OK["id"])
+        self.assertEqual(self.last_log()["outcome"], "submitted")
+        r = self.place(Fake(write=[{"s": "error", "code": -50, "message": "bad"}]))
+        self.assertEqual(r["code"], -50)
+        self.assertEqual(self.last_log()["outcome"], "rejected")
+        with self.assertRaises(RuntimeError):
+            self.place(Fake(write=[_http(400)]))
+        self.assertEqual(self.last_log()["outcome"], "error")
+
+    def test_4xx_with_unreadable_body_is_plain_error(self):
+        fake = Fake(write=[_UnreadableHTTPError(400, ConnectionResetError("reset"))])
+        with self.assertRaises(RuntimeError) as cm:
+            self.place(fake)
+        self.assertNotIsInstance(cm.exception, fyers_client.FyersOrderUnknown)
+        self.assertEqual(fake.n("GET"), 0)
+        self.assertEqual(self.last_log()["outcome"], "error")
+
+    def test_429_still_retried_and_get_5xx_still_retried(self):
+        fake = Fake(write=[_http(429, {"Retry-After": "0"}), OK])
+        self.assertEqual(self.place(fake)["id"], OK["id"])
+        self.assertEqual(fake.n("POST"), 2)
+        fake = Fake(get=[_http(502), _http(503), {"s": "ok", "data": 1}])
+        self.assertEqual(self.call(fake, self.fc.profile)["data"], 1)
+        self.assertEqual(fake.n("GET"), 3)
+
+    def test_supplied_tag_sent_unchanged(self):
+        tpl = dict(ORDER, orderTag="mybot")
+        a = Fake(write=[OK])
+        r = self.place(a, tpl)
+        self.assertEqual((a.sent()["orderTag"], r["orderTag"]), ("mybot", "mybot"))
+        self.assertEqual(tpl, dict(ORDER, orderTag="mybot"))  # caller's dict untouched
+
+    def test_generated_tag_when_none(self):
+        a, b = Fake(write=[OK]), Fake(write=[OK])
+        self.place(a)
+        self.place(b)
+        ta, tb = a.sent()["orderTag"], b.sent()["orderTag"]
+        self.assertNotEqual(ta, tb)
+        for t in (ta, tb):
+            self.assertTrue(t.startswith("ai") and t.isalnum() and len(t) <= 30)
+        d = Fake(write=[OK])
+        self.place(d, dict(ORDER, productType="BO"))
+        self.assertNotIn("orderTag", d.sent())
+
+    def test_find_orders_by_tag_plain_and_prefixed(self):
+        b = book({"id": "1", "orderTag": "1:abc"}, {"id": "2", "orderTag": "abc"},
+                 {"id": "3", "orderTag": "1:abcd"})
+        r = self.call(Fake(get=[b]), lambda: self.fc.find_orders_by_tag("abc"))
+        self.assertEqual([o["id"] for o in r], ["1", "2"])
+
+
+# --- cancelling ------------------------------------------------------------
+class CancelTests(_Base):
+    def cancel(self, fake):
+        return self.call(fake, lambda: self.fc.cancel_order("7", dry_run=False))
+
+    def test_500_then_cancelled_is_confirmed_with_top_level_id(self):
+        r = self.cancel(Fake(write=[_http(500)], get=[book({"id": "7", "status": 1})]))
+        self.assertEqual((r["s"], r["verified"], r["id"]), ("ok", True, "7"))
+        self.assertEqual(self.last_log()["data"]["outcome"], "confirmed_after_check")
+
+    def test_500_then_still_open_is_unknown(self):
+        fake = Fake(write=[_http(500), {"s": "ok"}], get=[book({"id": "7", "status": 6})])
+        with self.assertRaises(fyers_client.FyersOrderUnknown) as cm:
+            self.cancel(fake)
+        msg = str(cm.exception)
+        self.assertIn("Cancel status UNKNOWN (HTTP 500): order 7 may already be cancelled.", msg)
+        self.assertIn("still OPEN (pending)", msg)
+        self.assertEqual(fake.n("DELETE"), 1)
+        self.assertEqual(self.last_log()["data"]["outcome"], "unknown")
+
+    def test_success_logged(self):
+        self.cancel(Fake(write=[{"s": "ok", "code": 1103, "id": "7"}]))
+        self.assertEqual(self.last_log()["data"]["outcome"], "submitted")
+
+
+# --- kill switch -----------------------------------------------------------
+class KillSwitchTests(_Base):
+    def activate(self, fake):
+        return self.call(fake, lambda: self.fc.activate_killswitch(dry_run=False))
+
+    def test_status(self):
+        f = Fake(get=[KS_OFF])
+        r = self.call(f, self.fc.killswitch_status)
+        self.assertEqual((r["killswitch"], r["openPositions"], r["pendingOrders"]), (False, 2, 1))
+        self.assertTrue(f.calls[0].full_url.endswith("/api/v3/killswitch/status"))
+
+    def test_dry_run_sends_no_post(self):
+        f = Fake(get=[KS_OFF])
+        r = self.call(f, self.fc.activate_killswitch)
+        self.assertEqual(r["s"], "dry_run")
+        self.assertEqual(f.n("POST"), 0)
+        self.assertFalse(self.log.exists())
+
+    def test_live_success(self):
+        f = Fake(write=[{"s": "ok", "code": 200, "message": "Client placed on Break. "}])
+        r = self.activate(f)
+        self.assertEqual(r["s"], "ok")
+        self.assertEqual((f.n("POST"), f.n("GET")), (1, 0))
+        self.assertTrue(f.calls[0].full_url.endswith("/api/v3/killswitch/activate"))
+        self.assertEqual(self.last_log()["event_type"], "killswitch_activate")
+
+    def test_timeout_but_active_is_confirmed(self):
+        f = Fake(write=[urllib.error.URLError(TimeoutError("timed out"))], get=[KS_ON])
+        r = self.activate(f)
+        self.assertIn("Kill switch CONFIRMED", r["message"])
+        self.assertEqual(f.n("POST"), 1)
+        self.assertEqual(self.last_log()["data"]["outcome"], "confirmed_after_check")
+
+    def test_already_active_rejection_is_confirmed(self):
+        f = Fake(write=[{"s": "error", "code": 1500, "message": "already active"}], get=[KS_ON])
+        self.assertEqual(self.activate(f)["s"], "ok")
+
+    def test_5xx_then_active_is_confirmed_once(self):
+        f = Fake(write=[_http(502)], get=[KS_ON])
+        self.assertEqual(self.activate(f)["s"], "ok")
+        self.assertEqual(f.n("POST"), 1)
+
+    def test_timeout_and_status_check_fails_still_logged(self):
+        f = Fake(write=[urllib.error.URLError(TimeoutError("timed out"))],
+                 get=[urllib.error.URLError("down")] * 4)
+        with self.assertRaises(fyers_client.FyersOrderUnknown) as cm:
+            self.activate(f)
+        msg = str(cm.exception)
+        self.assertIn("Kill switch status UNKNOWN", msg)
+        self.assertIn("trading may already be blocked for today", msg)
+        self.assertIn("could not check", msg)
+        self.assertIn("Re-check: fc.killswitch_status()", msg)
+        self.assertNotIn("order book", msg)
+        self.assertEqual(self.last_log()["data"]["outcome"], "unknown")
+
+    def test_error_and_not_active_is_unknown(self):
+        f = Fake(write=[urllib.error.URLError("conn reset")], get=[KS_OFF])
+        with self.assertRaises(fyers_client.FyersOrderUnknown) as cm:
+            self.activate(f)
+        self.assertIn("the kill switch is NOT active", str(cm.exception))
+
+    def test_rejected_and_not_active_returns_rejection(self):
+        rej = {"s": "error", "code": -99, "message": "Kill Switch cannot be activated."}
+        self.assertEqual(self.activate(Fake(write=[rej], get=[KS_OFF])), rej)
+        self.assertEqual(self.last_log()["data"]["outcome"], "rejected")
+
+
+# --- audit summary ---------------------------------------------------------
+class SummaryTests(_Base):
+    def test_summary_counts_new_outcomes(self):
+        self.place(Fake(write=[OK]))
+        with self.assertRaises(fyers_client.FyersOrderUnknown):
+            self.place(Fake(write=[_http(502)], get=[book()]))
+        with self.assertRaises(fyers_client.FyersOrderUnknown):
+            self.call(Fake(write=[_http(500)], get=[book()]),
+                      lambda: self.fc.cancel_order("7", dry_run=False))
+        s = trade_logger.summary()
+        self.assertEqual((s["submitted_orders"], s["unknown_orders"], s["unknown_events"]), (1, 1, 1))
+
+
+if __name__ == "__main__":
+    unittest.main()

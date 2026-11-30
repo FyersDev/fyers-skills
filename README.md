@@ -65,7 +65,12 @@ skills/
       dashboard.py          #   rank baseline + variants, render comparison dashboard
       evolution_log.py      #   append-only JSONL journal of rounds / variants / decisions
 assets/                     # fixtures / images
+tests/                      # mock-only regression tests (not shipped with the skills)
+  test_write_path.py        #   orders / cancels / kill switch: no resend, one check, logging
 ```
+
+Run the tests (stdlib only, no network, never places an order):
+`python3 -m unittest discover -s tests -v`
 
 ## Quick start (as a developer using this skill)
 
