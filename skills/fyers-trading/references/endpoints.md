@@ -18,6 +18,8 @@ Response envelope: success `{"s":"ok","code":200,...}`; error `{"s":"error","cod
 | Funds | GET | `/api/v3/funds` |
 | Holdings | GET | `/api/v3/holdings` |
 | Logout | POST | `/api/v3/logout` |
+| Kill switch status | GET | `/api/v3/killswitch/status` |
+| Kill switch activate ⚠️ blocks trading until next trading day | POST | `/api/v3/killswitch/activate` (body `{}`) |
 
 `funds.fund_limit[].id`: 1 Total Balance · 2 Utilized · 3 Clear Balance · 4 Realized P&L
 · 5 Collaterals · 6 Fund Transfer · 7 Receivables · 8 Adhoc Limit · 9 Limit at SOD · 10

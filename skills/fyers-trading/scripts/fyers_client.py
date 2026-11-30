@@ -19,6 +19,7 @@ Quick start:
 CLI smoke test (read-only):
     python scripts/fyers_client.py profile
     python scripts/fyers_client.py quotes NSE:SBIN-EQ NSE:INFY-EQ
+    python scripts/fyers_client.py killswitch      # kill switch status (never activates)
 """
 from __future__ import annotations
 
@@ -271,6 +272,43 @@ class FyersClient:
             return {"s": "dry_run", "code": 0, "message": "dry-run; nothing sent"}
         return self._request("DELETE", f"{API_BASE}/orders/sync", {"id": order_id})
 
+    # --- kill switch (SAFE: dry-run by default) -------------------------------
+    def killswitch_status(self) -> dict:
+        """{killswitch: bool, openPositions: int, pendingOrders: int, ...}."""
+        return self._get(f"{API_BASE}/killswitch/status")
+
+    def activate_killswitch(self, dry_run: bool = True) -> dict:
+        """Pause trading on ALL segments until the next trading day. No API undoes it.
+
+        Only with the user's explicit confirmation (SKILL.md rule 8). FYERS asks that
+        open positions be closed and pending orders cancelled first — the user decides.
+        An unclear outcome (error, lost response, "already active") is settled by
+        re-reading killswitch_status(), never by sending the POST again.
+        """
+        if dry_run:
+            print("[DRY-RUN] would POST /killswitch/activate (blocks trading until next trading day)")
+            return {"s": "dry_run", "code": 0, "message": "dry-run; nothing sent",
+                    "status": self.killswitch_status()}
+        try:
+            from .trade_logger import log_event
+        except ImportError:
+            from trade_logger import log_event
+        try:
+            result = self._request("POST", f"{API_BASE}/killswitch/activate", {})
+            err = None
+        except Exception as exc:
+            result, err = None, exc
+        if not result or result.get("s") != "ok":
+            status = self.killswitch_status()
+            if status.get("killswitch") is True:
+                result = {"s": "ok", "code": 200, "message": "Kill switch is active "
+                          "(confirmed via status)", "status": status}
+                err = None
+        log_event("killswitch_activate", {"result": result, "error": str(err) if err else None})
+        if err:
+            raise err
+        return result
+
 
 def _cli() -> int:
     if len(sys.argv) < 2:
@@ -288,6 +326,8 @@ def _cli() -> int:
         print(json.dumps(fc.quotes(sys.argv[2:] or ["NSE:SBIN-EQ"]), indent=2))
     elif cmd == "status":
         print(json.dumps(fc.market_status(), indent=2))
+    elif cmd == "killswitch":  # status only — activation is deliberately not on the CLI
+        print(json.dumps(fc.killswitch_status(), indent=2))
     else:
         print(f"unknown command: {cmd}")
         return 2

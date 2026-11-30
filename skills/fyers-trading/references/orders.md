@@ -109,3 +109,25 @@ limitPrice,...}]}` returns `margin_total`, `margin_new_order`, `margin_avail`. C
 ## Order rate limit
 ≤10 order ops/sec (place+modify+cancel combined). HTTP 429 → read `Retry-After` (sec) and
 `X-Retry-After-Ms` (ms) headers and back off.
+
+## Kill switch — `/api/v3/killswitch/{status,activate}`
+Source: https://fyers.in/api-docs/v3/api/account/kill-switch/
+- **What it does:** "pauses trading across all segments on your account" — no new positions on
+  any segment. Applies across API, web and app. "Trading resumes automatically on the next
+  trading day." **There is no API to turn it off** — treat activation as irreversible for the day.
+- **Before activating** FYERS asks that you close all open positions and cancel pending orders
+  (pending GTT orders can stay). Show the user the status counts and let *them* decide — never
+  exit positions or cancel orders automatically as part of activating.
+- **Status** → `{"s":"ok","killswitch":false,"openPositions":2,"pendingOrders":1,"message":"Kill Switch is not activated."}`
+- **Activate** → `{"s":"ok","code":200,"message":"Client placed on Break. "}`. Fails with
+  "Kill Switch cannot be activated" for blocked / debarred / pending-closure accounts. On 502/504
+  (`code -99`) the outcome is unknown — **re-read status, don't resend**.
+
+```python
+fc.killswitch_status()                      # read-only; CLI: python scripts/fyers_client.py killswitch
+fc.activate_killswitch()                    # dry-run (default): prints, shows status, sends nothing
+fc.activate_killswitch(dry_run=False)       # LIVE — only after explicit user confirmation (SKILL.md rule 8)
+# SDK (fyers-apiv3 >= 3.3.0): fyers.get_killswitch_status(), fyers.activate_killswitch()
+```
+`activate_killswitch(dry_run=False)` settles an unclear result (error, lost response, "already
+active") by re-reading the status, and logs every attempt to `~/.fyers/trades.jsonl`.
