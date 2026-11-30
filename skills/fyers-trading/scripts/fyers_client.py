@@ -106,15 +106,34 @@ def _slices(result) -> list[dict] | None:
     out = []
     for x in d:
         b = x.get("body") if isinstance(x.get("body"), dict) else {}
-        if x.get("statusCode") == 200 and b.get("s") == "ok" and b.get("id"):
+        sc = x.get("statusCode")
+        if sc == 200 and b.get("s") == "ok" and b.get("id"):
             outcome = "placed"
-        elif b.get("s") == "error":
-            outcome = "rejected"
+        elif (sc is None or (isinstance(sc, int) and 400 <= sc < 500)) and b.get("s") == "error":
+            outcome = "rejected"  # only a 4xx (or no status) slice error is a definite rejection
         else:
-            outcome = "unclear"  # missing body / id, 5xx statusCode, unknown shape
+            outcome = "unclear"  # 5xx slice (may have gone through, whatever the body says),
+            #                      missing body / id, unexpected status, unknown shape
         out.append({"id": b.get("id"), "outcome": outcome,
                     "message": b.get("message") or x.get("statusDescription")})
     return out
+
+
+_LIVE = {2, 4, 6}  # filled, in transit, pending — the order (slice) is or was live
+
+
+def _book_slice(o: dict) -> dict:
+    """An orderbook entry in the same {id, outcome, message} shape as a slice response."""
+    st = o.get("status")
+    outcome = "placed" if st in _LIVE else ORDER_STATUS.get(st, "unclear")
+    return {"id": o.get("id"), "outcome": outcome, "message": o.get("message") or ""}
+
+
+def _slice_contract(slices: list[dict]) -> dict:
+    """One result contract for sliced orders, however reached: `ids` = live slices only,
+    `id` = first live slice (never a rejected one), `slices` = every slice's outcome."""
+    live = [s["id"] for s in slices if s["outcome"] == "placed"]
+    return {"ids": live, "id": live[0] if live else None, "slices": slices}
 
 
 def _tl():
@@ -338,8 +357,9 @@ class FyersClient:
 
         result = self._write(
             "place", "POST", f"{API_BASE}/orders/sync", order,
-            verify=lambda amb: self._verify_place(tag, tag_is_ours,
-                                                  len(getattr(amb, "slices", ())) or None),
+            verify=lambda amb: self._verify_place(
+                tag, tag_is_ours, is_slice=bool(order.get("isSliceOrder")),
+                expected=len(getattr(amb, "slices", ())) or None),
             log=lambda outcome, res: _tl().log_order(order, res, dry_run=False, outcome=outcome))
         if isinstance(result, dict) and tag:
             result.setdefault("orderTag", tag)
@@ -424,9 +444,8 @@ class FyersClient:
                    "verified": True, "data": data}
             if isinstance(data, dict) and data.get("id") is not None:
                 out["id"] = data["id"]  # same shape as a normal success
-            elif isinstance(data, list):  # several orders (slices) for this attempt
-                out["ids"] = [o.get("id") for o in data]
-                out["id"] = out["ids"][0] if out["ids"] else None
+            elif isinstance(data, list):  # several orders (slices): same contract as a direct reply
+                out.update(_slice_contract([_book_slice(o) for o in data]))
             print(f"NOTE: {out['message']}", file=sys.stderr)
             log(f"{verdict}_after_check", out)
             return out
@@ -446,8 +465,7 @@ class FyersClient:
         if any(s["outcome"] == "unclear" for s in slices):
             return None
         placed = [s for s in slices if s["outcome"] == "placed"]
-        out = {**result, "slices": slices, "ids": [s["id"] for s in placed],
-               "id": placed[0]["id"] if placed else None}
+        out = {**result, **_slice_contract(slices)}
         if len(placed) == len(slices):
             out["s"] = "ok"
             log("submitted", out)
@@ -466,12 +484,17 @@ class FyersClient:
         return lambda outcome, res: _tl().log_event(
             event, {"payload": payload, "outcome": outcome, "result": res})
 
-    def _verify_place(self, tag: str | None, tag_is_ours: bool, expected: int | None = None):
-        """Settle only when the match provably belongs to THIS attempt: a tag this call
-        generated is unique to it. A caller's own tag may be shared with earlier orders
-        (an old rejection could be mistaken for this one), so it is listed, never settled.
-        A sliced order shows up as several orders with the same tag; `expected` is the
-        slice count when known, so a partial view isn't mistaken for the whole order."""
+    def _verify_place(self, tag: str | None, tag_is_ours: bool, is_slice: bool = False,
+                      expected: int | None = None):
+        """Settle only when the match provably belongs to THIS attempt AND is complete.
+
+        - A tag this call generated is unique to it; a caller's own tag may be shared with
+          earlier orders, so it is listed, never settled.
+        - A sliced order shows up as several orders with the same tag. It settles only when
+          the slice count is known (`expected`, from the slice response) and every slice is
+          in the order book — otherwise a slice still in transit could be missed and a
+          resubmission would duplicate it. Unknown count (e.g. after a 502) -> never settled.
+        - A non-sliced order is exactly one order."""
         if not tag:
             return None, None, "this order type has no tag, so it can't be matched — check fc.orderbook()"
         found = self.find_orders_by_tag(tag)
@@ -482,17 +505,26 @@ class FyersClient:
                                          f"can't be proven — orders with it today: {listed}")
         if not found:
             return None, None, f"no order with tag {tag} in the order book yet (it may still be in transit)"
-        if expected and len(found) < expected:
-            return None, found, (f"only {len(found)} of {expected} slices with tag {tag} in the "
-                                 f"order book so far: {listed} (the rest may still be in transit)")
-        rejected = [o for o in found if o.get("status") == 5]
-        data = found[0] if len(found) == 1 else found
-        if len(rejected) == len(found):
-            reasons = "; ".join(f"order {o.get('id')} was rejected: {o.get('message') or 'no reason given'}"
-                                for o in found)
+        need = expected or (None if is_slice else 1)
+        if need is None:
+            return None, found, (f"sliced order and the number of slices is unknown, so the "
+                                 f"{len(found)} order(s) found with tag {tag} can't be proven to be "
+                                 f"all of them: {listed} (others may still be in transit)")
+        if len(found) != need:
+            return None, found, (f"{len(found)} of {need} expected orders with tag {tag} in the "
+                                 f"order book so far: {listed}"
+                                 + (" (the rest may still be in transit)" if len(found) < need else ""))
+        outcomes = [_book_slice(o)["outcome"] for o in found]
+        if "unclear" in outcomes:
+            return None, found, f"order status not recognised: {listed}"
+        data = found[0] if need == 1 else found
+        live = outcomes.count("placed")
+        if live == 0:
+            reasons = "; ".join(f"order {o.get('id')} was {_book_slice(o)['outcome']}: "
+                                f"{o.get('message') or 'no reason given'}" for o in found)
             return "rejected", data, reasons
-        if rejected:
-            return "partial", data, f"some orders with tag {tag} were rejected: {listed}"
+        if live < len(found):
+            return "partial", data, f"some orders with tag {tag} are not live: {listed}"
         return "confirmed", data, f"in the order book: {listed}"
 
     def _verify_cancel(self, order_id: str):

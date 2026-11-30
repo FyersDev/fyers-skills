@@ -348,19 +348,59 @@ class SlicedOrderTests(_Base):
             self.place_sliced(fake)
         msg = str(cm.exception)
         self.assertIn("1 of 2 slices unclear", msg)
-        self.assertIn("only 1 of 2 slices with tag", msg)
+        self.assertIn("1 of 2 expected orders with tag", msg)
         self.assertEqual(self.last_log()["outcome"], "unknown")
 
-    def test_502_on_sliced_order_reports_every_slice(self):
-        # no slice response at all; check finds 3 orders for the generated tag, one rejected
+    def test_502_on_sliced_order_never_settles(self):
+        # Finding: after a 502 the slice count is unknown. Neither a visible rejection nor
+        # visible live slices prove the whole submission — others may still be in transit.
+        for visible in ([("1", 5)], [("1", 6), ("2", 2)], [("1", 6), ("2", 5)]):
+            with self.subTest(visible=visible):
+                def found(req, visible=visible):
+                    return book(*(entry(self.tag, id=i, status=s) for i, s in visible))
+                fake = Fake(write=[self.remember_tag_then(_http(502))], get=[found])
+                with self.assertRaises(fyers_client.FyersOrderUnknown) as cm:
+                    self.place_sliced(fake)
+                self.assertIn("number of slices is unknown", str(cm.exception))
+                self.assertNotIn("REJECTED", self.err.getvalue())
+                self.assertEqual(self.last_log()["outcome"], "unknown")
+
+    def test_502_on_non_sliced_order_still_settles(self):
+        fake = Fake(write=[self.remember_tag_then(_http(502))],
+                    get=[lambda req: book(entry(self.tag, id="8", status=6))])
+        r = self.place(fake)
+        self.assertEqual((r["s"], r["id"]), ("ok", "8"))
+
+    def test_slice_level_5xx_with_error_body_is_unclear(self):
+        # Finding: a slice with statusCode 504 may have gone through even if body says error.
+        bad = {"statusCode": 504, "statusDescription": "Gateway Timeout",
+               "body": {"s": "error", "code": -99, "message": "timeout"}}
+        fake = Fake(write=[sliced(slice_ok("1"), bad)], get=[book()])
+        with self.assertRaises(fyers_client.FyersOrderUnknown) as cm:
+            self.place_sliced(fake)
+        self.assertIn("1 of 2 slices unclear", str(cm.exception))
+        self.assertEqual(fake.n("GET"), 1)  # reconciled, not taken as a rejection
+
+    def test_reconciled_partial_id_is_live_slice_even_if_rejected_listed_first(self):
+        # Finding: both paths share one contract — ids = live slices only, id = first live.
+        bad = {"statusCode": 504, "body": {"s": "error"}}
         def found(req):
-            return book(entry(self.tag, id="1", status=6), entry(self.tag, id="2", status=5),
-                        entry(self.tag, id="3", status=2))
-        fake = Fake(write=[self.remember_tag_then(_http(502))], get=[found])
+            return book(entry(self.tag, id="1", status=5, message="RMS"), entry(self.tag, id="2", status=6))
+        fake = Fake(write=[self.remember_tag_then(sliced(bad, slice_ok("2")))], get=[found])
         r = self.place_sliced(fake)
-        self.assertEqual((r["s"], r["ids"]), ("partial", ["1", "2", "3"]))
-        self.assertIn("2 (rejected)", r["message"])
+        self.assertEqual((r["s"], r["id"], r["ids"]), ("partial", "2", ["2"]))
+        self.assertEqual([(s["id"], s["outcome"]) for s in r["slices"]], [("1", "rejected"), ("2", "placed")])
         self.assertEqual(self.last_log()["outcome"], "partial_after_check")
+
+    def test_direct_and_reconciled_results_share_the_contract(self):
+        direct = self.place_sliced(Fake(write=[sliced(slice_rej(), slice_ok("2"))]))
+        bad = {"statusCode": 504}
+        def found(req):
+            return book(entry(self.tag, id="1", status=5), entry(self.tag, id="2", status=6))
+        rec = self.place_sliced(Fake(write=[self.remember_tag_then(sliced(bad, slice_ok("2")))], get=[found]))
+        for key in ("id", "ids"):
+            self.assertEqual(direct[key], rec[key], key)
+        self.assertEqual([s["outcome"] for s in direct["slices"]], [s["outcome"] for s in rec["slices"]])
 
     def test_summary_counts_partial(self):
         self.place_sliced(Fake(write=[sliced(slice_ok("1"), slice_rej())]))

@@ -48,7 +48,16 @@ Field rules:
   `{"code":1101,"message":"Order Slice placed successfully","data":[{"statusCode":200,
   "body":{"s":"ok","code":1101,"id":"…"}}, …]}`. `place_order()` judges each slice and returns
   `s` = `ok` (all placed) / `partial` (some rejected — part of the quantity is live) / `error`,
-  plus `ids` (placed slice IDs), `id` (first) and `slices` (`[{id, outcome, message}]`).
+  plus `ids` (live slice IDs only), `id` (first live slice — never a rejected one) and
+  `slices` (`[{id, outcome, message}]`). The same contract is used when the result is reached
+  through the order-book check.
+  - A slice with a **5xx `statusCode` is unclear** even if its body says `error` — it may
+    have gone through — so it goes to the check, not counted as rejected.
+  - **A sliced order settles from the order book only when every slice is accounted for**:
+    the slice count must be known from the response and all slices must be visible. After a
+    502 / timeout with no slice response the count is unknown, so the outcome stays UNKNOWN
+    (with the slices found so far listed) — never "rejected" or "confirmed" from a partial
+    view, which could lead to resubmitting quantity that is still in transit.
 
 Response: `{"s":"ok","code":1101,"message":"Order submitted... Ref. No.XXX","id":"XXX"}`.
 Code `201` = request made but no ack → the client treats it as an unclear outcome (below).
